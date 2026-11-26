@@ -66,13 +66,24 @@ struct PDFCreationSettings
 	PDFCreationSettings(
 		bool inCompressStreams, 
 		bool inEmbedFonts,
-		bool inBinaryData=true,
 		EncryptionOptions inDocumentEncryptionOptions = EncryptionOptions::DefaultEncryptionOptions(), 
-		bool inWriteXrefAsXrefStream = false):DocumentEncryptionOptions(inDocumentEncryptionOptions){
+		bool inWriteXrefAsXrefStream = false,
+		bool inBinaryData = true):DocumentEncryptionOptions(inDocumentEncryptionOptions){
 		CompressStreams = inCompressStreams;
 		EmbedFonts = inEmbedFonts;
 		BinaryData = inBinaryData;
 		WriteXrefAsXrefStream = inWriteXrefAsXrefStream;
+	}
+
+	// Preserve the fork's existing (compress, embed, binaryData) call form while
+	// keeping the upstream EncryptionOptions third-argument signature above.
+	PDFCreationSettings(bool inCompressStreams, bool inEmbedFonts, bool inBinaryData):
+		PDFCreationSettings(inCompressStreams,
+							inEmbedFonts,
+							EncryptionOptions::DefaultEncryptionOptions(),
+							false,
+							inBinaryData)
+	{
 	}
 
 };
