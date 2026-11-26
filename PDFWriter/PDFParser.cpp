@@ -952,7 +952,7 @@ EStatusCode PDFParser::ParsePagesObjectIDs()
 
 		// safe: bounded above by actualXrefSize (an ObjectIDType) by the check above
 		mPagesCount = (unsigned long)pagesCountValue;
-		mPagesObjectIDs = new ObjectIDType[mPagesCount];
+		mPagesObjectIDs = new ObjectIDType[mPagesCount]();
 
 		// now iterate through pages objects, and fill up the IDs [don't really need the object ID for the root pages tree...but whatever
 		status = ParsePagesIDs(pages.GetPtr(),pagesReference->mObjectID);
@@ -967,7 +967,17 @@ EStatusCode PDFParser::ParsePagesIDs(PDFDictionary* inPageNode,ObjectIDType inNo
 	unsigned long currentPageIndex = 0;
 	PDFParsingPath parsingPath;
 
-	return ParsePagesIDs(inPageNode, inNodeObjectID, currentPageIndex, parsingPath);
+	EStatusCode status = ParsePagesIDs(inPageNode, inNodeObjectID, currentPageIndex, parsingPath);
+
+	// every declared page must be reached: otherwise the remaining IDs are unset and
+	// the declared /Count would not describe the actual page list.
+	if(status == PDFHummus::eSuccess && currentPageIndex != mPagesCount)
+	{
+		TRACE_LOG2("PDFParser::ParsePagesIDs, reached %lu pages but the declared count is %lu", currentPageIndex, mPagesCount);
+		status = PDFHummus::eFailure;
+	}
+
+	return status;
 }
 
 static const std::string scPage = "Page";
@@ -1031,6 +1041,12 @@ EStatusCode PDFParser::ParsePagesIDs(
 			{
 				if (it.GetItem()->GetType() == PDFObject::ePDFObjectNull) {
 					// null pointer. mark as empty page
+					if(ioCurrentPageIndex >= mPagesCount)
+					{
+						TRACE_LOG("PDFParser::ParsePagesIDs, there are more pages than the page count specifies. fail.");
+						status = PDFHummus::eFailure;
+						break;
+					}
 					mPagesObjectIDs[ioCurrentPageIndex] = 0;
 					++ioCurrentPageIndex;
 					continue;
@@ -2171,15 +2187,20 @@ EStatusCodeAndIByteReader PDFParser::WrapWithPredictorStream(IByteReader* inputS
 			PDFObjectCastPtr<PDFInteger> columns(QueryDictionaryObject(inDecodeParams,"Columns"));
 			PDFObjectCastPtr<PDFInteger> colors(QueryDictionaryObject(inDecodeParams,"Colors"));
 			PDFObjectCastPtr<PDFInteger> bitsPerComponent(QueryDictionaryObject(inDecodeParams,"BitsPerComponent"));
-			LongBufferSizeType columnsValue = columns.GetPtr() ?
-																(IOBasicTypes::LongBufferSizeType)columns->GetValue() :
-																1;
-			LongBufferSizeType colorsValue = colors.GetPtr() ?
-																(IOBasicTypes::LongBufferSizeType)colors->GetValue() :
-																1;
-			LongBufferSizeType bitsPerComponentValue = bitsPerComponent.GetPtr() ?
-																(IOBasicTypes::LongBufferSizeType)bitsPerComponent->GetValue() :
-																8;
+			long long columnsRaw = columns.GetPtr() ? columns->GetValue() : 1;
+			long long colorsRaw = colors.GetPtr() ? colors->GetValue() : 1;
+			long long bitsPerComponentRaw = bitsPerComponent.GetPtr() ? bitsPerComponent->GetValue() : 8;
+
+			if(columnsRaw <= 0 || colorsRaw <= 0)
+			{
+				TRACE_LOG2("PDFParser::WrapWithPredictorStream, invalid Columns (%lld) or Colors (%lld)", columnsRaw, colorsRaw);
+				status = PDFHummus::eFailure;
+				break;
+			}
+
+			LongBufferSizeType columnsValue = (IOBasicTypes::LongBufferSizeType)columnsRaw;
+			LongBufferSizeType colorsValue = (IOBasicTypes::LongBufferSizeType)colorsRaw;
+			LongBufferSizeType bitsPerComponentValue = (IOBasicTypes::LongBufferSizeType)bitsPerComponentRaw;
 
 			// validate bits per component
 			if(

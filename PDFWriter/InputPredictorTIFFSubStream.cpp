@@ -27,9 +27,15 @@ using namespace IOBasicTypes;
 InputPredictorTIFFSubStream::InputPredictorTIFFSubStream(void)
 {
 	mSourceStream = NULL;
+	mColors = 0;
+	mBitsPerComponent = 0;
+	mColumns = 0;
 	mRowBuffer = NULL;
-	mReadColors = NULL;
 	mReadColorsCount = 0;
+	mReadColors = NULL;
+	mReadColorsIndex = NULL;
+	mIndexInColor = 0;
+	mBitMask = 0;
 }
 
 InputPredictorTIFFSubStream::InputPredictorTIFFSubStream(IByteReader* inSourceStream,
@@ -53,7 +59,8 @@ InputPredictorTIFFSubStream::~InputPredictorTIFFSubStream(void)
 
 LongBufferSizeType InputPredictorTIFFSubStream::Read(Byte* inBuffer,LongBufferSizeType inBufferSize)
 {
-	if(!mSourceStream)
+	if(!mSourceStream || !mReadColorsIndex || mReadColors == NULL || mRowBuffer == NULL ||
+	   mColors == 0 || mColumns == 0 || mBitsPerComponent == 0)
 		return 0;
 
 	LongBufferSizeType readBytes = 0;
@@ -87,7 +94,7 @@ LongBufferSizeType InputPredictorTIFFSubStream::Read(Byte* inBuffer,LongBufferSi
 
 bool InputPredictorTIFFSubStream::NotEnded()
 {
-	if(!mSourceStream)
+	if(!mSourceStream || !mReadColorsIndex || mReadColors == NULL)
 		return false;
 	return mSourceStream->NotEnded() || (LongBufferSizeType)(mReadColorsIndex - mReadColors) < mReadColorsCount;
 }
@@ -107,6 +114,15 @@ void InputPredictorTIFFSubStream::Assign(IByteReader* inSourceStream,
 	delete[] mReadColors;
 	mReadColors = NULL;
 	mReadColorsCount = 0;
+
+	// Reset the remaining state so a rejected parameter set cannot leave Read using
+	// values from a previous assignment or an uninitialized construction.
+	mColors = 0;
+	mBitsPerComponent = 0;
+	mColumns = 0;
+	mReadColorsIndex = NULL;
+	mIndexInColor = 0;
+	mBitMask = 0;
 
 	// Validate inputs
 	if(inColumns == 0 || inColors == 0 || inBitsPerComponent == 0)
