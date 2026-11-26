@@ -31,6 +31,7 @@ InputPredictorTIFFSubStream::InputPredictorTIFFSubStream(void)
 	mBitsPerComponent = 0;
 	mColumns = 0;
 	mRowBuffer = NULL;
+	mRowBufferSize = 0;
 	mReadColorsCount = 0;
 	mReadColors = NULL;
 	mReadColorsIndex = NULL;
@@ -60,7 +61,7 @@ InputPredictorTIFFSubStream::~InputPredictorTIFFSubStream(void)
 LongBufferSizeType InputPredictorTIFFSubStream::Read(Byte* inBuffer,LongBufferSizeType inBufferSize)
 {
 	if(!mSourceStream || !mReadColorsIndex || mReadColors == NULL || mRowBuffer == NULL ||
-	   mColors == 0 || mColumns == 0 || mBitsPerComponent == 0)
+	   mRowBufferSize == 0 || mColors == 0 || mColumns == 0 || mBitsPerComponent == 0)
 		return 0;
 
 	LongBufferSizeType readBytes = 0;
@@ -75,9 +76,9 @@ LongBufferSizeType InputPredictorTIFFSubStream::Read(Byte* inBuffer,LongBufferSi
 	// now repeatedly read bytes from the input stream, and decode
 	while(readBytes < inBufferSize && mSourceStream->NotEnded())
 	{
-		if(mSourceStream->Read(mRowBuffer,(mColumns*mColors*mBitsPerComponent)/8) != (mColumns*mColors*mBitsPerComponent)/8)
+		if(mSourceStream->Read(mRowBuffer,mRowBufferSize) != mRowBufferSize)
 		{
-			TRACE_LOG("InputPredictorPNGSubStream::Read, problem, expected columns*colors*bitspercomponent/8 number read. didn't make it");
+			TRACE_LOG("InputPredictorTIFFSubStream::Read, problem, expected a full predictor row. didn't make it");
 			readBytes = 0;
 			break;
 		}
@@ -111,6 +112,7 @@ void InputPredictorTIFFSubStream::Assign(IByteReader* inSourceStream,
 	// Clean up previous buffers
 	delete[] mRowBuffer;
 	mRowBuffer = NULL;
+	mRowBufferSize = 0;
 	delete[] mReadColors;
 	mReadColors = NULL;
 	mReadColorsCount = 0;
@@ -162,6 +164,7 @@ void InputPredictorTIFFSubStream::Assign(IByteReader* inSourceStream,
 	mColumns = inColumns;
 
 	mRowBuffer = new Byte[bufferSize];
+	mRowBufferSize = bufferSize;
 
 	mReadColorsCount = colorsTimesColumns;
 	// only the sub-byte path in DecodeBufferToColors can leave cells unwritten when
@@ -190,9 +193,16 @@ void InputPredictorTIFFSubStream::ReadByteFromColorsArray(Byte& outBuffer)
 	else if(8 > mBitsPerComponent)
 	{
 		outBuffer = 0;
-		for(Byte i=0;i<(8/mBitsPerComponent);++i)
+		const LongBufferSizeType samplesPerByte = 8/mBitsPerComponent;
+		for(LongBufferSizeType i=0;i<samplesPerByte;++i)
 		{
-			outBuffer = (outBuffer<<mBitsPerComponent) + (Byte)(*mReadColorsIndex);
+			outBuffer = (outBuffer<<mBitsPerComponent);
+			// the final group may contain fewer samples than a full output byte;
+			// leave the missing low-order samples at zero instead of reading past
+			// mReadColors. the array is value-initialized, so in-bounds unwritten
+			// cells already decode as 0.
+			if(mReadColorsIndex < mReadColors + mReadColorsCount)
+				outBuffer += (Byte)(*mReadColorsIndex);
 			++mReadColorsIndex;
 		}
 	}
@@ -223,25 +233,18 @@ void InputPredictorTIFFSubStream::DecodeBufferToColors()
 	}
 	else if(8 > mBitsPerComponent)
 	{
-		bool stop = false;
-		for(; !stop && i < (mReadColorsCount*mBitsPerComponent/8);++i)
+		const LongBufferSizeType samplesPerByte = 8/mBitsPerComponent;
+		for(; i < mRowBufferSize;++i)
 		{
-			for(LongBufferSizeType j=0; j < (LongBufferSizeType)(8/mBitsPerComponent); ++j)
+			for(LongBufferSizeType j=0; j < samplesPerByte; ++j)
 			{
-				LongBufferSizeType writeIndex = (i+1)*8/mBitsPerComponent - j - 1;
-				// defensive bounds check: with non-power-of-two BitsPerComponent or
-				// counts that don't divide evenly, the computed index could in principle
-				// land outside the mReadColors array. break out of both loops, since
-				// writeIndex grows monotonically with i and would keep tripping; unfilled
-				// cells were zero-initialized in Assign(), so downstream reads see 0.
-				if(writeIndex >= mReadColorsCount)
-				{
-					TRACE_LOG3("InputPredictorTIFFSubStream::DecodeBufferToColors, write index %zu out of bounds (count=%zu, bpc=%u), aborting decode",
-						(size_t)writeIndex, (size_t)mReadColorsCount, (unsigned)mBitsPerComponent);
-					stop = true;
-					break;
-				}
-				mReadColors[writeIndex] = mRowBuffer[i] & mBitMask;
+				LongBufferSizeType writeIndex = (i+1)*samplesPerByte - j - 1;
+				// The final byte may hold fewer samples than a full output byte. Its
+				// low-order (right-padded) groups have indices past the sample count;
+				// skip those cells and keep decoding the in-bounds high-order groups.
+				// Unwritten cells stay zero from the Assign() value-initialization.
+				if(writeIndex < mReadColorsCount)
+					mReadColors[writeIndex] = mRowBuffer[i] & mBitMask;
 				mRowBuffer[i] = mRowBuffer[i]>>mBitsPerComponent;
 			}
 		}

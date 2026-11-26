@@ -51,6 +51,7 @@ private:
 	IOBasicTypes::LongBufferSizeType mColumns;
 	
 	IOBasicTypes::Byte* mRowBuffer;
+	IOBasicTypes::LongBufferSizeType mRowBufferSize;
 	IOBasicTypes::LongBufferSizeType mReadColorsCount;
 	unsigned short* mReadColors;
 	unsigned short* mReadColorsIndex;
