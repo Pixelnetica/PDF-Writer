@@ -205,10 +205,14 @@ void InputPredictorTIFFSubStream::ReadByteFromColorsArray(Byte& outBuffer)
 				outBuffer += (Byte)(*mReadColorsIndex);
 			++mReadColorsIndex;
 		}
+		// keep the cursor inside the array's one-past range; the final group may
+		// advance it further even though no further dereference follows.
+		if(mReadColorsIndex > mReadColors + mReadColorsCount)
+			mReadColorsIndex = mReadColors + mReadColorsCount;
 	}
 	else // 8 < mBitsPerComponent [which is just 16 for now]
 	{
-		outBuffer =(Byte)(((*mReadColorsIndex)>>(mBitsPerComponent - mIndexInColor*8)) & 0xff);
+		outBuffer =(Byte)(((*mReadColorsIndex)>>(mBitsPerComponent - (mIndexInColor+1)*8)) & 0xff);
 		++mIndexInColor;
 		if(mBitsPerComponent/8 == mIndexInColor)
 		{
@@ -255,7 +259,7 @@ void InputPredictorTIFFSubStream::DecodeBufferToColors()
 		{
 			mReadColors[i] = 0;
 			for(Byte j=0;j<mBitsPerComponent/8;++j)
-				mReadColors[i] = (mReadColors[i]<<mBitsPerComponent) + mRowBuffer[i*mBitsPerComponent/8 + j];
+				mReadColors[i] = (mReadColors[i]<<8) + mRowBuffer[i*mBitsPerComponent/8 + j];
 		}
 	}
 

@@ -94,6 +94,11 @@ LongBufferSizeType InputPredictorPNGOptimumStream::Read(Byte* inBuffer,LongBuffe
 			break;
 		}
 		mFunctionType = *mBuffer;
+		if(mFunctionType > 4)
+		{
+			TRACE_LOG1("InputPredictorPNGOptimumStream::Read, invalid row filter tag %u", (unsigned)mFunctionType);
+			break;
+		}
 		*mBuffer = 0; // so i can use this as "left" value...we don't care about this one...it's just a tag
 		mIndex = mBuffer+1; // skip the first tag
 
@@ -148,6 +153,9 @@ void InputPredictorPNGOptimumStream::DecodeNextByte(Byte& outDecodedByte)
 			outDecodedByte = (Byte)(PaethPredictor(leftVal,(char)mUpValues[pos],upLeftVal) + (char)*mIndex);
 			break;
 		}
+		default:
+			outDecodedByte = 0;
+			break;
 	}
 
 	*mIndex = outDecodedByte; // saving the encoded value back to the buffer, for later copying as "Up value", and current using as "Left" value
