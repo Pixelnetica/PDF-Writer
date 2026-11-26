@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.19)
 # Soname
 # MAJOR is incremented when symbols are removed or changed in an incompatible way
 # MINOR is incremented when new symbols are added
-project(PDFHummus VERSION 4.7.0)
+project(PDFHummus VERSION 4.9.2)
 
 
 option(USE_BUNDLED  "Whether to use bundled libraries" TRUE)
@@ -12,12 +12,69 @@ option(PDFHUMMUS_NO_DCT  "Whether to drop support for DCT streams parsing (will 
 option(PDFHUMMUS_NO_TIFF "Whether to drop TIFF Images support (will not use LibTiff)" )
 option(PDFHUMMUS_NO_PNG "Whether to drop PNG Images support (will not use LibPng)" )
 option(PDFHUMMUS_NO_OPENSSL "Whether to drop OpenSSL Usage, and therefore PDF2.0 encryption support (will not allow encryption or decryption of PDF2.0 files)" )
+option(PDFHUMMUS_NO_BCRYPT "Whether to drop use of Windows's BCryptGenRandom API as the CSPRNG fallback for pseudo-random generation when OpenSSL is not available (Windows only; falls back to seeded rand())" )
+
+# Optional sanitizer build (requires clang). Accepts comma-separated -fsanitize= values:
+# address, undefined, address,undefined, thread, memory. Empty (default) = no sanitizer.
+# Flags are applied globally so they also instrument bundled dependencies (zlib, freetype, libpng, libjpeg, libtiff, libaesgm).
+# See wiki: Sanitizer-Builds-Of-PDFWriter
+set(PDFHUMMUS_SANITIZER "" CACHE STRING "Build with the given clang sanitizer (e.g. address, undefined, address,undefined). Empty = off.")
+
+if(PDFHUMMUS_SANITIZER)
+    message(STATUS "Building with sanitizer: ${PDFHUMMUS_SANITIZER}")
+    add_compile_options(-fsanitize=${PDFHUMMUS_SANITIZER} -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=${PDFHUMMUS_SANITIZER})
+endif()
+
+# Fuzzing harness build (requires LLVM clang + lld + libFuzzer runtime).
+# Declared up here (before the dependency subdirectories) so the instrumentation
+# flag flows into PDFWriter and every bundled dep (zlib, freetype, libpng,
+# libjpeg, libtiff, libaesgm). Without this, libFuzzer only sees ~5 edges
+# (the harness body) and coverage-guided exploration is effectively off.
+# See wiki: Fuzz-Testing
+option(BUILD_FUZZING_HARNESS "Build the fuzzing harnesses, requires LLVM's clang + lld")
+
+if(BUILD_FUZZING_HARNESS)
+    message(STATUS "Building with fuzzing instrumentation: -fsanitize=fuzzer-no-link,address")
+    add_compile_options(-fsanitize=fuzzer-no-link,address -fno-omit-frame-pointer -g -O2)
+    add_link_options(-fsanitize=address)
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-if(NOT USE_BUNDLED)
-    FIND_PACKAGE(PkgConfig)
+# OpenSSL detection and AES implementation choice - done early to inform all subsequent logic
+if(NOT PDFHUMMUS_NO_OPENSSL)
+    find_package (OpenSSL)
+    if (OPENSSL_FOUND)
+        set(PDFHUMMUS_DEPENDS_OPENSSL "find_dependency(OpenSSL)")
+        set(USE_OPENSSL_AES TRUE)
+        message(STATUS "Using OpenSSL for AES encryption")
+    else(OPENSSL_FOUND)
+        message(WARNING "OpenSSL not found, disabling PDF 2.0 encyrption/decryption")
+        set (PDFHUMMUS_NO_OPENSSL TRUE)
+        set(USE_OPENSSL_AES FALSE)
+        message(STATUS "Using LibAesgm for AES encryption")
+    endif(OPENSSL_FOUND)
+else()
+    set(USE_OPENSSL_AES FALSE)
+    message(STATUS "Using LibAesgm for AES encryption")
+endif()
 
+# bcrypt is a standard Windows SDK library. It used here as fallback to create random bytes
+# for AES encryption when OpenSSL is not available.
+if(WIN32 AND NOT PDFHUMMUS_NO_BCRYPT)
+    message(STATUS "Using BCryptGenRandom for Windows pseudo-random fallback")
+endif()
+
+# getentropy() (glibc >= 2.25, BSDs) reads random bytes directly from the kernel with no
+# file descriptor involved - preferred over /dev/urandom on POSIX when declared, since it
+# needs no open/read/close, can't leak a descriptor, and works in containers without /dev.
+if(UNIX)
+    include(CheckSymbolExists)
+    check_symbol_exists(getentropy "unistd.h" PDFHUMMUS_HAVE_GETENTROPY)
+endif()
+
+if(NOT USE_BUNDLED)
     # zlib
     if(USE_UNBUNDLED_FALLBACK_BUNDLED)
         find_package (ZLIB)
@@ -57,7 +114,9 @@ if(NOT USE_BUNDLED)
         if(aesgm_FOUND)
             set (USING_UNBUNDLED_aesgm TRUE)
         else(aesgm_FOUND)
-            ADD_SUBDIRECTORY(LibAesgm)
+            if(NOT USE_OPENSSL_AES)
+                ADD_SUBDIRECTORY(LibAesgm)
+            endif()
         endif(aesgm_FOUND)
     else(USE_UNBUNDLED_FALLBACK_BUNDLED)
         find_package (Aesgm REQUIRED)
@@ -128,25 +187,6 @@ if(NOT USE_BUNDLED)
         set(PDFHUMMUS_DEPENDS_PNG "find_dependency(PNG)")
     endif()    
 
-    # OpenSSL
-    if(NOT PDFHUMMUS_NO_OPENSSL)
-        find_package (OpenSSL)
-        if (OPENSSL_FOUND)
-            set (USING_UNBUNDLED_OPENSSL TRUE)
-        else(OPENSSL_FOUND)
-            if(USE_UNBUNDLED_FALLBACK_BUNDLED)
-                # no bundled open ssl option, so turn off open ssl anyways
-                message(WARNING "OpenSSL not found and there's no bundled option, disabling PDF 2.0 encyrption/decryption")
-                set (PDFHUMMUS_NO_OPENSSL TRUE)
-            else(USE_UNBUNDLED_FALLBACK_BUNDLED)
-                message(WARNING "OpenSSL not found, disabling PDF 2.0 encyrption/decryption")
-               set (PDFHUMMUS_NO_OPENSSL TRUE)
-            endif(USE_UNBUNDLED_FALLBACK_BUNDLED)
-        endif(OPENSSL_FOUND)
-    endif(NOT PDFHUMMUS_NO_OPENSSL)
-    if(USING_UNBUNDLED_PNG)
-        set(PDFHUMMUS_DEPENDS_OPENSSL "find_dependency(PNG)")
-    endif()    
 
 else(NOT USE_BUNDLED)
     # zlib
@@ -156,7 +196,9 @@ else(NOT USE_BUNDLED)
     ADD_SUBDIRECTORY(FreeType)
 
     # libaesgm
-    ADD_SUBDIRECTORY(LibAesgm)
+    if(NOT USE_OPENSSL_AES)
+        ADD_SUBDIRECTORY(LibAesgm)
+    endif()
 
     # libjpeg
     if(NOT PDFHUMMUS_NO_DCT)
@@ -173,22 +215,7 @@ else(NOT USE_BUNDLED)
         ADD_SUBDIRECTORY(LibPng)
     endif(NOT PDFHUMMUS_NO_PNG)
 
-    if(NOT PDFHUMMUS_NO_OPENSSL)
-        # OpenSSL is never bundled
-        find_package (OpenSSL)
-        if (OPENSSL_FOUND)
-            set (USING_UNBUNDLED_OPENSSL TRUE)       
-        else(OPENSSL_FOUND)
-            message(WARNING "OpenSSL not found and there's no bundled option, disabling PDF 2.0 encyrption/decryption")
-            set (PDFHUMMUS_NO_OPENSSL TRUE)
-        endif(OPENSSL_FOUND)
-        if(USING_UNBUNDLED_OPENSSL)
-            set(PDFHUMMUS_DEPENDS_OPENSSL "find_dependency(OpenSSL)")
-        endif(USING_UNBUNDLED_OPENSSL)
-    endif(NOT PDFHUMMUS_NO_OPENSSL)
-
 endif(NOT USE_BUNDLED)
-
 
 ADD_SUBDIRECTORY(PDFWriter)
 
@@ -197,9 +224,8 @@ if(PROJECT_IS_TOP_LEVEL AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/PDFWriterTesting)
     # avoid installing the testing lib altogether when included in another project.
     # it's annoying when in parent all, and more annoying to then get the tests added
     # to the parent project ctest.
-
-    # option specific for testing
-    option(BUILD_FUZZING_HARNESS "Build the fuzzing harness, requires LLVM's clang")
+    # BUILD_FUZZING_HARNESS is declared near the top of this file so its
+    # instrumentation flag reaches the bundled-dep subdirectory builds.
 
     enable_testing()
     ADD_SUBDIRECTORY(PDFWriterTesting)

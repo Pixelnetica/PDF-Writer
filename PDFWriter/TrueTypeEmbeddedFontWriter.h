@@ -24,11 +24,11 @@
 #include "ObjectsBasicTypes.h"
 #include "OpenTypeFileInput.h"
 #include "OutputStringBufferStream.h"
-#include "InputFile.h"
 #include "TrueTypePrimitiveWriter.h"
 #include "InputStringBufferStream.h"
 #include "OpenTypePrimitiveReader.h"
 #include "MyStringBuf.h"
+#include "InputByteArrayStream.h"
 
 #include <vector>
 #include <set>
@@ -59,7 +59,8 @@ public:
 
 private:
 	OpenTypeFileInput mTrueTypeInput;
-	InputFile mTrueTypeFile;
+	InputByteArrayStream mMemoryFontStream;
+	IByteReaderWithPosition* mFontStream;
 	OutputStringBufferStream mFontFileStream;
 	TrueTypePrimitiveWriter mPrimitivesWriter;
 	InputStringBufferStream mFontFileReaderStream; // now this might be confusing - i'm using a reader
@@ -89,7 +90,6 @@ private:
 										MyStringBuf& outFontProgram);
 
 	void AddDependentGlyphs(UIntVector& ioSubsetGlyphIDs);
-	bool AddComponentGlyphs(unsigned int inGlyphID,UIntSet& ioComponents);
 
 	PDFHummus::EStatusCode WriteTrueTypeHeader();
 	unsigned short GetSmallerPower2(unsigned short inNumber);

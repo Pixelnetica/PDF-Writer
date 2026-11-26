@@ -22,10 +22,10 @@
 #include "EStatusCode.h"
 #include "ObjectsBasicTypes.h"
 #include "Type1Input.h"
-#include "InputFile.h"
 #include "CFFPrimitiveWriter.h"
 #include "OutputStringBufferStream.h"
 #include "MyStringBuf.h"
+#include "InputByteArrayStream.h"
 
 
 #include <vector>
@@ -62,7 +62,7 @@ public:
 
 private:
 	Type1Input mType1Input;
-	InputFile mType1File;
+	InputByteArrayStream mMemoryFontStream;
 	CFFPrimitiveWriter mPrimitivesWriter;
 	OutputStringBufferStream mFontFileStream;
 	StringVector mStrings;
@@ -88,8 +88,6 @@ private:
 								const std::string& inSubsetFontName,
 								bool& outNotEmbedded,
 								MyStringBuf& outFontProgram);
-	PDFHummus::EStatusCode AddDependentGlyphs(StringVector& ioSubsetGlyphIDs);
-	PDFHummus::EStatusCode AddComponentGlyphs(const std::string& inGlyphID,StringSet& ioComponents,bool &outFoundComponents);
 	PDFHummus::EStatusCode WriteCFFHeader();
 	PDFHummus::EStatusCode WriteName(const std::string& inSubsetFontName);
 	Byte GetMostCompressedOffsetSize(unsigned long inOffset);

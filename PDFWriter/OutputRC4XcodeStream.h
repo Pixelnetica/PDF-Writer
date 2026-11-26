@@ -21,10 +21,7 @@ limitations under the License.
 #pragma once
 #include "IByteWriterWithPosition.h"
 #include "RC4.h"
-
-#include <string>
-
-typedef std::basic_string<IOBasicTypes::Byte> ByteList;
+#include "ByteList.h"
 
 
 class OutputRC4XcodeStream : public IByteWriterWithPosition
@@ -37,6 +34,7 @@ public:
 
 	virtual IOBasicTypes::LongBufferSizeType Write(const IOBasicTypes::Byte* inBuffer, IOBasicTypes::LongBufferSizeType inSize);
 	virtual IOBasicTypes::LongFilePositionType GetCurrentPosition();
+	virtual PDFHummus::EStatusCode Flush();
 
 private:
 	bool mOwnsStream;

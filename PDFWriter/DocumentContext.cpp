@@ -261,6 +261,13 @@ EStatusCode	DocumentContext::FinalizeNewPDF()
 		WriteXrefReference(xrefTablePosition);
 		WriteFinalEOF();
 
+		if (mEncryptionHelper.HadEncryptionFailure())
+		{
+			TRACE_LOG("DocumentContext::FinalizeNewPDF, an encryption operation failed to write its output during this document's writing");
+			status = eFailure;
+			break;
+		}
+
 	} while(false);
 
 	return status;
@@ -1137,7 +1144,9 @@ EStatusCode DocumentContext::EndFormXObjectNoRelease(PDFFormXObject* inFormXObje
 	status = mObjectsContext->StartNewIndirectObject(inFormXObject->GetResourcesDictionaryObjectID());
 	if(status != eSuccess)
 		return status;
-	WriteResourcesDictionary(inFormXObject->GetResourcesDictionary());
+	status = WriteResourcesDictionary(inFormXObject->GetResourcesDictionary());
+	if(status != eSuccess)
+		return status;
 	mObjectsContext->EndIndirectObject();
 
     // now write writing tasks
@@ -1195,7 +1204,10 @@ EStatusCode DocumentContext::EndTiledPattern(PDFTiledPattern* inTiledPattern)
 	if(status != eSuccess) {
 		return status;
 	}
-	WriteResourcesDictionary(inTiledPattern->GetResourcesDictionary());
+	status = WriteResourcesDictionary(inTiledPattern->GetResourcesDictionary());
+	if(status != eSuccess) {
+		return status;
+	}
 	mObjectsContext->EndIndirectObject();
 
 
@@ -1314,6 +1326,8 @@ EStatusCode DocumentContext::WriteResourcesDictionary(ResourcesDictionary& inRes
 
 		// Color space
         status = WriteResourceDictionary(&inResourcesDictionary,resourcesContext,scColorSpaces,inResourcesDictionary.GetColorSpacesIterator());
+        if(status!=eSuccess)
+            break;
 
 		// Patterns
         status = WriteResourceDictionary(&inResourcesDictionary,resourcesContext,scPatterns,inResourcesDictionary.GetPatternsIterator());
@@ -1389,7 +1403,6 @@ EStatusCode DocumentContext::WriteResourceDictionary(ResourcesDictionary* inReso
             }
 
             IDocumentContextExtenderSet::iterator it = mExtenders.begin();
-            EStatusCode status = PDFHummus::eSuccess;
             for(; it != mExtenders.end() && eSuccess == status; ++it)
             {
                 status = (*it)->OnResourceDictionaryWrite(resourceContext,inResourceDictionaryLabel,mObjectsContext,this);
@@ -1493,11 +1506,19 @@ PDFFormXObject* DocumentContext::CreateFormXObjectFromJPGFile(const std::string&
 }
 
 
-
-
 PDFUsedFont* DocumentContext::GetFontForFile(const std::string& inFontFilePath,long inFontIndex)
 {
 	return mUsedFontsRepository.GetFontForFile(inFontFilePath,inFontIndex);
+}
+
+PDFUsedFont* DocumentContext::GetFontForFile(const std::vector<IOBasicTypes::Byte>& inFontBuffer,long inFontIndex)
+{
+	return mUsedFontsRepository.GetFontForFile(inFontBuffer,inFontIndex);
+}
+
+PDFUsedFont* DocumentContext::GetFontForStream(IByteReaderWithPosition* inFontStream,long inFontIndex)
+{
+	return mUsedFontsRepository.GetFontForStream(inFontStream,inFontIndex);
 }
 
 EStatusCode DocumentContext::WriteUsedFontsDefinitions()
@@ -1828,8 +1849,8 @@ EStatusCode DocumentContext::WritePageTreeState(ObjectsContext* inStateWriter,Ob
 	{
 		ObjectIDTypeList::iterator it = kidsObjectIDs.begin();
 		int i = 0;
-		for(;i < inPageTree->GetNodesCount();++i,++it)
-			WritePageTreeState(inStateWriter,*it,inPageTree->GetPageTreeChild(i));
+		for(;i < inPageTree->GetNodesCount() && eSuccess == status;++i,++it)
+			status = WritePageTreeState(inStateWriter,*it,inPageTree->GetPageTreeChild(i));
 	}
 
 	if(inPageTree == mCatalogInformation.GetCurrentPageTreeNode())
@@ -2263,6 +2284,9 @@ void DocumentContext::Cleanup()
 		(*it)->ReleaseDocumentContextReference();
 	mCopyingContexts.clear();
     mModifiedDocumentIDExists = false;
+	mNewPDFID.clear();
+	SetWriteXrefAsXrefStream(false);
+	mCurrentPageTreeIDInState = 0;
 
     ResourcesDictionaryAndStringToIResourceWritingTaskListMap::iterator itCategories = mResourcesTasks.begin();
 
@@ -2324,7 +2348,7 @@ void DocumentContext::Cleanup()
 				delete *itEndWritingTasks;
 
 		}
-		mMoreFormEndTasks.clear();		
+		mMorePageEndTasks.clear();
 	}
 
 
@@ -2458,12 +2482,13 @@ public:
 		// now write all info that's not overriden by this implementation
 		PDFParser* modifiedDocumentParser = mModifiedDocumentCopyingContext->GetSourceDocumentParser();
 		PDFObjectCastPtr<PDFDictionary> catalogDict(modifiedDocumentParser->QueryDictionaryObject(modifiedDocumentParser->GetTrailer(),"Root"));
-		MapIterator<PDFNameToPDFObjectMap>  catalogDictIt = catalogDict->GetIterator();
 
 		if (!catalogDict) {
 			// no catalog. not cool but possible. call quits
 			return eSuccess;
 		}
+
+		MapIterator<PDFNameToPDFObjectMap>  catalogDictIt = catalogDict->GetIterator();
 
 		// copy all elements that were not already written. in other words - overriden
 		while (catalogDictIt.MoveNext())
@@ -2585,6 +2610,14 @@ EStatusCode	DocumentContext::FinalizeModifiedPDF(PDFParser* inModifiedFileParser
 
 		WriteXrefReference(xrefTablePosition);
 		WriteFinalEOF();
+
+		if (mEncryptionHelper.HadEncryptionFailure())
+		{
+			TRACE_LOG("DocumentContext::FinalizeModifiedPDF, an encryption operation failed to write its output during this document's writing");
+			status = eFailure;
+			break;
+		}
+
 	} while(false);
 
 	return status;
@@ -2719,6 +2752,8 @@ ObjectIDType DocumentContext::WriteCombinedPageTree(PDFParser* inModifiedFilePar
         if(status != eSuccess)
         {
             TRACE_LOG("DocumentContext::WriteCombinedPageTree, Unable to copy original page tree. this probably means that the original file is protected - and is therefore unsupported for such activity as adding pages");
+            mObjectsContext->EndDictionary(pagesTreeContext);
+            mObjectsContext->EndIndirectObject();
             break;
         }
 
@@ -3138,8 +3173,8 @@ DoubleAndDoublePair DocumentContext::GetImageDimensions(
 
 				PDFPageInput helper(&pdfParser,pdfParser.ParsePage(inImageIndex));
 
-				imageWidth = helper.GetMediaBox().GetHeight();
-				imageHeight = helper.GetMediaBox().GetWidth();
+				imageWidth = helper.GetMediaBox().GetWidth();
+				imageHeight = helper.GetMediaBox().GetHeight();
 
 				break;
 			}

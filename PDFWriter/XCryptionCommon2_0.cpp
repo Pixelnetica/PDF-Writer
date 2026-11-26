@@ -20,9 +20,15 @@
 */
 #ifndef PDFHUMMUS_NO_OPENSSL
 #include "XCryptionCommon2_0.h"
+#include "AESConstants.h"
+#include "RandomGenerator.h"
+#include "Trace.h"
 #include <openssl/sha.h>
-#include <openssl/rand.h>
+#ifdef USE_OPENSSL_AES
+#include <openssl/evp.h>
+#else
 #include "aescpp.h"
+#endif
 
 #include <utility>
 #include <vector>
@@ -122,6 +128,99 @@ static ByteList createSHA512(const ByteList& inKey) {
     return result;
 }
 
+#ifdef USE_OPENSSL_AES
+
+static ByteList encryptKeySSL(const ByteList& inKey, const ByteList& inData, Byte* inIV, const EVP_CIPHER* cipher) {
+    ByteList result;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx)
+        return result;
+
+    Byte* keyBuffer = NULL;
+    Byte* dataBuffer = NULL;
+    Byte* outBuffer = NULL;
+
+    do {
+        keyBuffer = byteListToNewByteArray(inKey);
+        dataBuffer = byteListToNewByteArray(inData);
+        outBuffer = new Byte[inData.size()];
+
+        if (EVP_EncryptInit_ex(ctx, cipher, NULL, keyBuffer, inIV) != 1)
+            break;
+
+        EVP_CIPHER_CTX_set_padding(ctx, 0);
+
+        int outlen;
+        if (EVP_EncryptUpdate(ctx, outBuffer, &outlen, dataBuffer, inData.size()) != 1)
+            break;
+
+        result = byteArrayToByteList(outBuffer, outlen);
+    } while (false);
+
+    if (keyBuffer) delete[] keyBuffer;
+    if (dataBuffer) delete[] dataBuffer;
+    if (outBuffer) delete[] outBuffer;
+    EVP_CIPHER_CTX_free(ctx);
+
+    return result;
+}
+
+static ByteList encryptKeyCBC(const ByteList& inKey, const ByteList& inData, Byte* inIV) {
+    const EVP_CIPHER* cipher = (inKey.size() == 16) ? EVP_aes_128_cbc() : EVP_aes_256_cbc();
+    return encryptKeySSL(inKey, inData, inIV, cipher);
+}
+
+static ByteList encryptKeyECB(const ByteList& inKey, const ByteList& inData) {
+    const EVP_CIPHER* cipher = (inKey.size() == 16) ? EVP_aes_128_ecb() : EVP_aes_256_ecb();
+    return encryptKeySSL(inKey, inData, NULL, cipher);
+}
+
+static void performECBDecryption(const ByteList& inKey, Byte* keyBuffer, Byte* encryptedKeyBuffer, Byte* outputBuffer, size_t dataSize) {
+    const EVP_CIPHER* cipher = (inKey.size() == 16) ? EVP_aes_128_ecb() : EVP_aes_256_ecb();
+    
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx)
+        return;
+
+    do {
+        if (EVP_DecryptInit_ex(ctx, cipher, NULL, keyBuffer, NULL) != 1)
+            break;
+
+        EVP_CIPHER_CTX_set_padding(ctx, 0);
+
+        int outlen;
+        if (EVP_DecryptUpdate(ctx, outputBuffer, &outlen, encryptedKeyBuffer, dataSize) != 1)
+            break;
+
+    } while (false);
+
+    EVP_CIPHER_CTX_free(ctx);
+}
+
+static void performCBCZeroIVDecryption(const ByteList& inKey, Byte* keyBuffer, Byte* encryptedKeyBuffer, Byte* outputBuffer, size_t dataSize, Byte* iv) {
+    const EVP_CIPHER* cipher = (inKey.size() == 16) ? EVP_aes_128_cbc() : EVP_aes_256_cbc();
+    
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx)
+        return;
+
+    do {
+        if (EVP_DecryptInit_ex(ctx, cipher, NULL, keyBuffer, iv) != 1)
+            break;
+
+        EVP_CIPHER_CTX_set_padding(ctx, 0);
+
+        int outlen;
+        if (EVP_DecryptUpdate(ctx, outputBuffer, &outlen, encryptedKeyBuffer, dataSize) != 1)
+            break;
+
+    } while (false);
+
+    EVP_CIPHER_CTX_free(ctx);
+}
+
+#else
+
 static ByteList encryptKeyCBC(const ByteList& inKey, const ByteList& inData, Byte* inIV) {
     AESencrypt encrypt;
     Byte* keyBuffer = byteListToNewByteArray(inKey);
@@ -136,25 +235,7 @@ static ByteList encryptKeyCBC(const ByteList& inKey, const ByteList& inData, Byt
     delete[] keyBuffer;
     delete[] dataBuffer;
     delete[] outBuffer;
-    
-    return result;
-}
 
-static ByteList encryptKeyCBCZeroIV(const ByteList& inKey, const ByteList& inData) {
-    Byte zeroIV[AES_BLOCK_SIZE] = { // this is NOT a const. IV is used internally by AESencrypt, so it needs to be mutable
-        0,0,0,0,
-        0,0,0,0,
-        0,0,0,0,
-        0,0,0,0
-    };
-
-    return encryptKeyCBC(inKey, inData, zeroIV);
-}
-
-static ByteList encryptKeyCBC(const ByteList& inKey, const ByteList& inData, const ByteList& inIV) {
-    Byte* ivBuffer = byteListToNewByteArray(inIV);
-    ByteList result = encryptKeyCBC(inKey, inData, ivBuffer);
-    delete[] ivBuffer;
     return result;
 }
 
@@ -175,6 +256,41 @@ static ByteList encryptKeyECB(const ByteList& inKey, const ByteList& inData) {
 
     return result;
 }
+
+static void performECBDecryption(const ByteList& inKey, Byte* keyBuffer, Byte* encryptedKeyBuffer, Byte* outputBuffer, size_t dataSize) {
+    AESdecrypt decryptor;
+    decryptor.key(keyBuffer, inKey.size());
+    decryptor.ecb_decrypt(encryptedKeyBuffer, outputBuffer, dataSize);
+}
+
+static void performCBCZeroIVDecryption(const ByteList& inKey, Byte* keyBuffer, Byte* encryptedKeyBuffer, Byte* outputBuffer, size_t dataSize, Byte* iv) {
+    AESdecrypt decryptor;
+    decryptor.key(keyBuffer, inKey.size());
+    decryptor.cbc_decrypt(encryptedKeyBuffer, outputBuffer, dataSize, iv);
+}
+
+#endif
+
+static ByteList encryptKeyCBC(const ByteList& inKey, const ByteList& inData, const ByteList& inIV) {
+    Byte* ivBuffer = byteListToNewByteArray(inIV);
+    ByteList result = encryptKeyCBC(inKey, inData, ivBuffer);
+    delete[] ivBuffer;
+    return result;
+}
+
+static ByteList encryptKeyCBCZeroIV(const ByteList& inKey, const ByteList& inData) {
+    Byte zeroIV[AES_BLOCK_SIZE_BYTES] = { // this is NOT a const. IV is used internally by AESencrypt, so it needs to be mutable
+        0,0,0,0,
+        0,0,0,0,
+        0,0,0,0,
+        0,0,0,0
+    };
+
+    return encryptKeyCBC(inKey, inData, zeroIV);
+}
+
+
+
 
 static ByteListPair createHashRoundKey(const ByteList& inK, const ByteList& inTrimmedPassword, const ByteList& inAdditionalKey) {
     ByteList K1;  
@@ -256,11 +372,8 @@ static ByteList createHash(const ByteList& inKey, const ByteList& inTrimmedPassw
     return substr(K, 0, 32);  // done here (hurrah!)
 }
 
-
-
 static ByteList decryptKeyCBCZeroIV(const ByteList& inKey, const ByteList& inEncryptedKey) {
-    AESdecrypt decryptor;
-    unsigned char iv[AES_BLOCK_SIZE] = { // this is NOT a const. IV is used internally by AESdecrypt, so it needs to be mutable
+    unsigned char iv[AES_BLOCK_SIZE_BYTES] = { // this is NOT a const. IV is used internally by AESdecrypt, so it needs to be mutable
         0,0,0,0,
         0,0,0,0,
         0,0,0,0,
@@ -270,8 +383,7 @@ static ByteList decryptKeyCBCZeroIV(const ByteList& inKey, const ByteList& inEnc
     Byte* encryptedKeyBuffer = byteListToNewByteArray(inEncryptedKey);
     Byte* outputBuffer = new Byte[inEncryptedKey.size()];
 
-    decryptor.key(keyBuffer, inKey.size());
-    decryptor.cbc_decrypt(encryptedKeyBuffer, outputBuffer, inEncryptedKey.size(), iv);
+    performCBCZeroIVDecryption(inKey, keyBuffer, encryptedKeyBuffer, outputBuffer, inEncryptedKey.size(), iv);
     ByteList result = byteArrayToByteList(outputBuffer, inEncryptedKey.size());
 
     delete[] keyBuffer;
@@ -282,14 +394,11 @@ static ByteList decryptKeyCBCZeroIV(const ByteList& inKey, const ByteList& inEnc
 }
 
 static ByteList decryptKeyECB(const ByteList& inKey, const ByteList& inEncryptedKey) {
-    AESdecrypt decryptor;
-
     Byte* keyBuffer = byteListToNewByteArray(inKey);
     Byte* encryptedKeyBuffer = byteListToNewByteArray(inEncryptedKey);
     Byte* outputBuffer = new Byte[inEncryptedKey.size()];
 
-    decryptor.key(keyBuffer, inKey.size());
-    decryptor.ecb_decrypt(encryptedKeyBuffer, outputBuffer, inEncryptedKey.size());
+    performECBDecryption(inKey, keyBuffer, encryptedKeyBuffer, outputBuffer, inEncryptedKey.size());
     ByteList result = byteArrayToByteList(outputBuffer, inEncryptedKey.size());
 
     delete[] keyBuffer;
@@ -320,18 +429,11 @@ template <size_t N>
 static ByteList generateRandomBytes() {
     unsigned char buffer[N];
 
-    // trying to use openssl ran bytes
-    if (RAND_bytes(buffer, N) == 1) {
-        // awesome. return as a result
+    if (RandomGenerator::FillBytes(buffer, N) == PDFHummus::eSuccess)
         return ByteList(buffer, buffer + N);
-    } else {
-        // fallback (hopefully rare) using simple rand
-        ByteList result;
-        for (size_t i = 0; i < N; ++i) {
-            result.push_back(static_cast<Byte>(rand() % 256));
-        }
-        return result;
-    }
+
+    TRACE_LOG("XCryptionCommon2_0::generateRandomBytes, failed to get random bytes. aborting PDF 2.0 encryption key material generation.");
+    return ByteList();
 }
 static ByteList generate32RandomBytes() {
     return generateRandomBytes<32>();
@@ -451,6 +553,8 @@ ByteListPair XCryptionCommon2_0::CreateUandUEValues(
 
     // generate U
     ByteList randomBytes = generate16RandomBytes();
+    if (randomBytes.empty())
+        return ByteListPair(ByteList(), ByteList());
     ByteList userValidationSalt = substr(randomBytes, 0, 8);
     ByteList userKeySalt = substr(randomBytes, 8, 8);
     ByteList u = createHash(concat(trimmedPassword, userValidationSalt), trimmedPassword, scEmptyByteList);
@@ -476,6 +580,8 @@ ByteListPair XCryptionCommon2_0::CreateOandOEValues(
 
     // generate O
     ByteList randomBytes = generate16RandomBytes();
+    if (randomBytes.empty())
+        return ByteListPair(ByteList(), ByteList());
     ByteList ownerValidationSalt = substr(randomBytes, 0, 8);
     ByteList ownerKeySalt = substr(randomBytes, 8, 8);
     ByteList o = createHash(concat(concat(trimmedPassword, ownerValidationSalt), inU), trimmedPassword, inU);
@@ -523,6 +629,8 @@ ByteList XCryptionCommon2_0::CreatePerms(
     // 12-15 are intended to be "random data, which will be ignored".
     // i was thinking of using "hmms" but then figured let's leave less traces, so random bytes it is.
     ByteList randomBytes = generate4RandomBytes();
+    if (randomBytes.empty())
+        return ByteList();
     append(perms, randomBytes);
 
 

@@ -1,6 +1,23 @@
 set(PDFWRITER_LIB_VERSION ${PDFHummus_VERSION_MAJOR}.${PDFHummus_VERSION_MINOR}.0)
 set(PDFWRITER_SO_VERSION ${PDFHummus_VERSION_MAJOR})
 
+# Conditional AES sources
+if(USE_OPENSSL_AES)
+    set(AES_SOURCES
+        InputAESDecodeStreamSSL.cpp
+        OutputAESEncodeStreamSSL.cpp
+        InputAESDecodeStreamSSL.h
+        OutputAESEncodeStreamSSL.h
+    )
+else()
+    set(AES_SOURCES
+        InputAESDecodeStream.cpp
+        OutputAESEncodeStream.cpp
+        InputAESDecodeStream.h
+        OutputAESEncodeStream.h
+    )
+endif()
+
 add_library (PDFWriter
 #sources
 AbstractContentContext.cpp
@@ -9,6 +26,8 @@ ANSIFontWriter.cpp
 Ascii7Encoding.cpp
 ArrayOfInputStreamsStream.cpp
 ByteList.cpp
+ByteListSSOImpl.cpp
+ByteListVectorImpl.cpp
 CatalogInformation.cpp
 CFFANSIFontWriter.cpp
 CFFDescendentFontWriter.cpp
@@ -39,7 +58,7 @@ GraphicState.cpp
 GraphicStateStack.cpp
 IndirectObjectsReferenceRegistry.cpp
 InfoDictionary.cpp
-InputAESDecodeStream.cpp
+${AES_SOURCES}
 InputAscii85DecodeStream.cpp
 InputAsciiHexDecodeStream.cpp
 InputBufferedStream.cpp
@@ -52,6 +71,7 @@ InputFlateDecodeStream.cpp
 InputLZWDecodeStream.cpp
 InputLimitedStream.cpp
 InputOffsetStream.cpp
+InputOwnedByteArrayStream.cpp
 InputRC4XcodeStream.cpp
 InputPFBDecodeStream.cpp
 InputPredictorPNGOptimumStream.cpp
@@ -66,12 +86,13 @@ LayeredGlyphsDrawingContext.cpp
 LinearGradientShadingPatternWritingTask.cpp
 Log.cpp
 MD5Generator.cpp
+RandomGenerator.cpp
 RC4.cpp
 ObjectsContext.cpp
 OpenTypeFileInput.cpp
 OpenTypePrimitiveReader.cpp
-OutputAESEncodeStream.cpp
 OutputBufferedStream.cpp
+OutputConsoleStream.cpp
 OutputFile.cpp
 OutputFileStream.cpp
 OutputFlateDecodeStream.cpp
@@ -146,8 +167,10 @@ TrailerInformation.cpp
 TrueTypeANSIFontWriter.cpp
 TrueTypeDescendentFontWriter.cpp
 TrueTypeEmbeddedFontWriter.cpp
+TrueTypeGlyphDependencies.cpp
 TrueTypePrimitiveWriter.cpp
 Type1Input.cpp
+Type1PSTokens.cpp
 Type1ToCFFEmbeddedFontWriter.cpp
 Type1ToType2Converter.cpp
 Type2CharStringWriter.cpp
@@ -165,6 +188,7 @@ XObjectContentContext.cpp
 #headers
 AbstractContentContext.h
 AbstractWrittenFont.h
+AESConstants.h
 AdapterIByteReaderWithPositionToIReadPositionProvider.h
 ANSIFontWriter.h
 Ascii7Encoding.h
@@ -172,6 +196,8 @@ ArrayOfInputStreamsStream.h
 BetweenIncluding.h
 BoxingBase.h
 ByteList.h
+ByteListSSOImpl.h
+ByteListVectorImpl.h
 CatalogInformation.h
 CFFANSIFontWriter.h
 CFFDescendentFontWriter.h
@@ -227,7 +253,6 @@ ITiledPatternEndWritingTask.h
 IFreeTypeFaceExtender.h
 IndirectObjectsReferenceRegistry.h
 InfoDictionary.h
-InputAESDecodeStream.h
 InputAscii85DecodeStream.h
 InputAsciiHexDecodeStream.h
 InputBufferedStream.h
@@ -240,6 +265,7 @@ InputFlateDecodeStream.h
 InputLZWDecodeStream.h
 InputLimitedStream.h
 InputOffsetStream.h
+InputOwnedByteArrayStream.h
 InputRC4XcodeStream.h
 InputPFBDecodeStream.h
 InputPredictorPNGOptimumStream.h
@@ -265,6 +291,7 @@ LinearGradientShadingPatternWritingTask.h
 Log.h
 MapIterator.h
 MD5Generator.h
+RandomGenerator.h
 RC4.h
 MyStringBuf.h
 ObjectsBasicTypes.h
@@ -272,8 +299,8 @@ ObjectsContext.h
 ObjectsContextExtenderAdapter.h
 OpenTypeFileInput.h
 OpenTypePrimitiveReader.h
-OutputAESEncodeStream.h
 OutputBufferedStream.h
+OutputConsoleStream.h
 OutputFile.h
 OutputFileStream.h
 OutputFlateDecodeStream.h
@@ -337,6 +364,7 @@ RefCountObject.h
 RefCountPtr.h
 ResourcesDictionary.h
 SafeBufferMacrosDefs.h
+SafeParse.h
 SimpleGlyphsDrawingContext.h
 SimpleStringTokenizer.h
 Singleton.h
@@ -355,8 +383,10 @@ TrailerInformation.h
 TrueTypeANSIFontWriter.h
 TrueTypeDescendentFontWriter.h
 TrueTypeEmbeddedFontWriter.h
+TrueTypeGlyphDependencies.h
 TrueTypePrimitiveWriter.h
 Type1Input.h
+Type1PSTokens.h
 Type1ToCFFEmbeddedFontWriter.h
 Type1ToType2Converter.h
 Type2CharStringWriter.h
@@ -391,11 +421,13 @@ else(USING_UNBUNDLED_Freetype)
 endif(USING_UNBUNDLED_Freetype)
 
 # libaesgm
-if(USING_UNBUNDLED_aesgm)
-    target_link_libraries(PDFWriter Aesgm::Aesgm)
-else(USING_UNBUNDLED_aesgm)
-    target_link_libraries(PDFWriter PDFHummus::LibAesgm)
-endif(USING_UNBUNDLED_aesgm)
+if(NOT USE_OPENSSL_AES)
+    if(USING_UNBUNDLED_aesgm)
+        target_link_libraries(PDFWriter Aesgm::Aesgm)
+    else(USING_UNBUNDLED_aesgm)
+        target_link_libraries(PDFWriter PDFHummus::LibAesgm)
+    endif(USING_UNBUNDLED_aesgm)
+endif()
 
 # libjpeg
 if(PDFHUMMUS_NO_DCT)
@@ -434,10 +466,24 @@ endif(PDFHUMMUS_NO_PNG)
 
 # openssl
 if(PDFHUMMUS_NO_OPENSSL)
-    target_compile_definitions(PDFWriter PUBLIC PDFHUMMUS_NO_OPENSSL=1)    
+    target_compile_definitions(PDFWriter PUBLIC PDFHUMMUS_NO_OPENSSL=1)
 else(PDFHUMMUS_NO_OPENSSL)
     target_link_libraries(PDFWriter OpenSSL::Crypto)
+    if(USE_OPENSSL_AES)
+        target_compile_definitions(PDFWriter PRIVATE USE_OPENSSL_AES=1)
+    endif()
 endif(PDFHUMMUS_NO_OPENSSL)
+
+# bcrypt (Windows CSPRNG fallback for RandomGenerator)
+if(WIN32 AND NOT PDFHUMMUS_NO_BCRYPT)
+    target_link_libraries(PDFWriter bcrypt)
+else()
+    target_compile_definitions(PDFWriter PRIVATE PDFHUMMUS_NO_BCRYPT=1)
+endif()
+
+if(PDFHUMMUS_HAVE_GETENTROPY)
+    target_compile_definitions(PDFWriter PRIVATE PDFHUMMUS_HAVE_GETENTROPY=1)
+endif()
 
 target_include_directories(PDFWriter
     INTERFACE
@@ -557,6 +603,7 @@ EPDFVersion.h
 EStatusCode.h
 MyStringBuf.h
 SafeBufferMacrosDefs.h
+SafeParse.h
 )
 
 source_group(Infrastructure\\Encoding FILES
@@ -575,6 +622,8 @@ WinAnsiEncoding.h
 source_group(Infrastructure\\Encryption FILES
 MD5Generator.cpp
 MD5Generator.h
+RandomGenerator.cpp
+RandomGenerator.h
 RC4.cpp
 RC4.h
 )
@@ -601,8 +650,6 @@ IByteReader.h
 IByteReaderWithPosition.h
 IByteWriter.h
 IByteWriterWithPosition.h
-InputAESDecodeStream.cpp
-InputAESDecodeStream.h
 InputAscii85DecodeStream.cpp
 InputAscii85DecodeStream.h
 InputAsciiHexDecodeStream.cpp
@@ -625,6 +672,8 @@ InputLimitedStream.cpp
 InputLimitedStream.h
 InputOffsetStream.cpp
 InputOffsetStream.h
+InputOwnedByteArrayStream.cpp
+InputOwnedByteArrayStream.h
 InputRC4XcodeStream.cpp
 InputRC4XcodeStream.h
 InputStreamSkipperStream.cpp
@@ -636,10 +685,10 @@ InputStringStream.h
 InterpretedGradientStop.h
 IOBasicTypes.h
 IReadPositionProvider.h
-OutputAESEncodeStream.cpp
-OutputAESEncodeStream.h
 OutputBufferedStream.cpp
 OutputBufferedStream.h
+OutputConsoleStream.cpp
+OutputConsoleStream.h
 OutputFile.cpp
 OutputFile.h
 OutputFileStream.cpp
@@ -790,6 +839,8 @@ SimpleStringTokenizer.h
 source_group("XCryption" FILES
 ByteList.cpp
 ByteList.h
+ByteListSSOImpl.cpp
+ByteListSSOImpl.h
 DecryptionHelper.cpp
 DecryptionHelper.h
 EncryptionHelper.cpp
@@ -905,6 +956,8 @@ PSBool.cpp
 PSBool.h
 Type1Input.cpp
 Type1Input.h
+Type1PSTokens.cpp
+Type1PSTokens.h
 Type1ToCFFEmbeddedFontWriter.cpp
 Type1ToCFFEmbeddedFontWriter.h
 Type1ToType2Converter.cpp

@@ -25,9 +25,8 @@
 #include "PDFInteger.h"
 #include "PDFObject.h"
 #include "PDFSymbol.h"
-#include "BoxingBase.h"
 #include "PDFDictionary.h"
-#include "BoxingBase.h"
+#include "SafeParse.h"
 #include "PDFIndirectObjectReference.h"
 #include "PDFName.h"
 #include "PDFArray.h"
@@ -47,6 +46,8 @@
 #include "ArrayOfInputStreamsStream.h"
 
 #include  <algorithm>
+#include <cerrno>
+#include <cstdlib>
 using namespace PDFHummus;
 
 #define MAX_XREF_SIZE 9999999999LL
@@ -174,7 +175,12 @@ EStatusCode PDFParser::ParseHeaderLine()
 	{
 		if(tokenizerResult.second.compare(0,scPDFMagic.size(),scPDFMagic) == 0)
 		{
-			mPDFLevel = Double(tokenizerResult.second.substr(scPDFMagic.size()));
+			std::string versionToken = tokenizerResult.second.substr(scPDFMagic.size());
+			if(!PDFHummus::TryParse(versionToken, mPDFLevel))
+			{
+				TRACE_LOG1("PDFParser::ParseHeaderLine, PDF version token '%s' is not a valid number.", versionToken.c_str());
+				return PDFHummus::eFailure;
+			}
 			mStream.SetOffset(mStream.GetCurrentPosition() - tokenizerResult.second.size() - 1);
 			return PDFHummus::eSuccess;
 		}
@@ -550,9 +556,22 @@ EStatusCode PDFParser::InitializeXref()
 	return PDFHummus::eSuccess;
 }
 
-typedef BoxingBaseWithRW<ObjectIDType> ObjectIDTypeBox;
-typedef BoxingBaseWithRW<unsigned long> ULong;
-typedef BoxingBaseWithRW<LongFilePositionType> LongFilePositionTypeBox;
+static const ObjectIDType scMaxObjectIDType = (ObjectIDType)(-1);
+
+static bool ParseObjectIDTypeToken(const std::string& inToken, ObjectIDType& outValue)
+{
+	errno = 0;
+	char* endPtr = NULL;
+	unsigned long parsedValue = std::strtoul(inToken.c_str(), &endPtr, 10);
+	if (errno == ERANGE || endPtr == inToken.c_str() || *endPtr != 0)
+		return false;
+
+	if (parsedValue > (unsigned long)scMaxObjectIDType)
+		return false;
+
+	outValue = (ObjectIDType)parsedValue;
+	return true;
+}
 
 
 EStatusCode PDFParser::ExtendXrefToSize(XrefEntryInputVector& inXrefTable, ObjectIDType inXrefSize) {
@@ -621,7 +640,13 @@ EStatusCode PDFParser::ParseXrefFromXrefTable(XrefEntryInputVector& inXrefTable,
 				break;
 
 			// parse segment start
-			ObjectIDType segmentStart = ObjectIDTypeBox(token.second);
+			ObjectIDType segmentStart;
+			if(!ParseObjectIDTypeToken(token.second, segmentStart))
+			{
+				TRACE_LOG1("PDFParser::ParseXref, invalid section start token while reading xref: %s", token.second.substr(0, MAX_TRACE_SIZE - 200).c_str());
+				status = PDFHummus::eFailure;
+				break;
+			}
 			
 			// for first xref (one with no Prev), first object must be 0. some files incorrectly start at 1.
 			// this should take care of this, adding extra measure of safety when reading the first xref
@@ -636,9 +661,26 @@ EStatusCode PDFParser::ParseXrefFromXrefTable(XrefEntryInputVector& inXrefTable,
 				break;
 			}
 			// parse segment size
-			if(ObjectIDTypeBox(token.second) == 0)
+			ObjectIDType segmentSize;
+			if(!ParseObjectIDTypeToken(token.second, segmentSize))
+			{
+				TRACE_LOG1("PDFParser::ParseXref, invalid section size token while reading xref: %s", token.second.substr(0, MAX_TRACE_SIZE - 200).c_str());
+				status = PDFHummus::eFailure;
+				break;
+			}
+			if(segmentSize == 0)
 				continue; // probably will never happen
-			firstNonSectionObject = currentObject + ObjectIDTypeBox(token.second);
+
+			// guard against overflow when computing the segment end. ObjectIDType is
+			// unsigned, so a wrap would yield a small firstNonSectionObject and either
+			// skip the entry-reading loop entirely or read into the wrong object slots.
+			if(segmentSize > scMaxObjectIDType - currentObject)
+			{
+				TRACE_LOG2("PDFParser::ParseXref, xref segment overflows object id space (start=%lu size=%lu)", (unsigned long)currentObject, (unsigned long)segmentSize);
+				status = PDFHummus::eFailure;
+				break;
+			}
+			firstNonSectionObject = currentObject + segmentSize;
 
             // if the segment declared objects above the xref size, consult policy on what to do
             if(firstNonSectionObject > inXrefSize && mAllowExtendingSegments)
@@ -661,8 +703,20 @@ EStatusCode PDFParser::ParseXrefFromXrefTable(XrefEntryInputVector& inXrefTable,
 					if (status != eSuccess)
 						break;
 
-					inXrefTable[currentObject].mObjectPosition = LongFilePositionTypeBox(std::string((const char*)entry, 10));
-					inXrefTable[currentObject].mRivision = ULong(std::string((const char*)(entry + 11), 5));
+					std::string positionToken((const char*)entry, 10);
+					std::string revisionToken((const char*)(entry + 11), 5);
+					if(!PDFHummus::TryParse(positionToken, inXrefTable[currentObject].mObjectPosition))
+					{
+						TRACE_LOG1("PDFParser::ParseXrefFromXrefTable, xref entry offset '%s' is not numeric.", positionToken.c_str());
+						status = PDFHummus::eFailure;
+						break;
+					}
+					if(!PDFHummus::TryParse(revisionToken, inXrefTable[currentObject].mRivision))
+					{
+						TRACE_LOG1("PDFParser::ParseXrefFromXrefTable, xref entry revision '%s' is not numeric.", revisionToken.c_str());
+						status = PDFHummus::eFailure;
+						break;
+					}
 					inXrefTable[currentObject].mType = entry[17] == 'n' ? eXrefEntryExisting:eXrefEntryDelete;
 				}
 				++currentObject;
@@ -747,9 +801,13 @@ PDFObject* PDFParser::ParseNewObject(ObjectIDType inObjectId)
 
 	// cycle check out
 	if(mNewObjectParsingPath.ExitObject(inObjectId) != eSuccess)
+	{
+		if(result)
+			result->Release();
 		return NULL;
+	}
 
-	return result;	
+	return result;
 }
 
 ObjectIDType PDFParser::GetObjectsCount()
@@ -880,7 +938,20 @@ EStatusCode PDFParser::ParsePagesObjectIDs()
 			break;
 		}
 
-		mPagesCount = (unsigned long)totalPagesCount->GetValue();
+		long long pagesCountValue = totalPagesCount->GetValue();
+		if(!ValidateObjectsCount(pagesCountValue))
+		{
+			// every leaf page is an indirect object that must have an xref entry, so the
+			// declared /Count cannot legitimately exceed the number of entries we read.
+			// note: do NOT compare against mXrefSize directly - that is the trailer /Size
+			// value (attacker-controlled). GetXrefSize() clamps it to mXrefTable.size().
+			TRACE_LOG1("PDFParser::ParsePagesObjectIDs, invalid pages count %lld", pagesCountValue);
+			status = PDFHummus::eFailure;
+			break;
+		}
+
+		// safe: bounded above by actualXrefSize (an ObjectIDType) by the check above
+		mPagesCount = (unsigned long)pagesCountValue;
 		mPagesObjectIDs = new ObjectIDType[mPagesCount];
 
 		// now iterate through pages objects, and fill up the IDs [don't really need the object ID for the root pages tree...but whatever
@@ -946,10 +1017,7 @@ EStatusCode PDFParser::ParsePagesIDs(
 		else if(scPages == objectType->GetValue())
 		{
 			// a Page tree node
-			PDFObject* pKids= inPageNode->QueryDirectObject("Kids");
-			if (pKids && pKids->GetType() == PDFObject::ePDFObjectIndirectObjectReference)
-				pKids= ParseNewObject(((PDFIndirectObjectReference*)pKids)->mObjectID);
-			PDFObjectCastPtr<PDFArray> kidsObject(pKids);
+			PDFObjectCastPtr<PDFArray> kidsObject(QueryDictionaryObject(inPageNode,"Kids"));
 			if(!kidsObject)
 			{
 				TRACE_LOG("PDFParser::ParsePagesIDs, unable to find page kids array");
@@ -1070,6 +1138,71 @@ PDFObject* PDFParser::QueryDictionaryObject(PDFDictionary* inDictionary,const st
 	}
 }
 
+static const std::string scParent = "Parent";
+static const int scMaxInheritedLookupDepth = 100;
+
+PDFObject* PDFParser::QueryInheritedDictionaryEntry(PDFDictionary* inDictionary,const std::string& inName,
+                                                    PDFParsingPath* ioParsingPath,int inCurrentDepth)
+{
+	if(!inDictionary)
+		return NULL;
+
+	if(inCurrentDepth >= scMaxInheritedLookupDepth)
+	{
+		TRACE_LOG2("PDFParser::QueryInheritedDictionaryEntry, reached maximum inherited lookup depth of %d while searching for %s",
+			scMaxInheritedLookupDepth, inName.substr(0, 100).c_str());
+		return NULL;
+	}
+
+	if(inDictionary->Exists(inName))
+	{
+		return QueryDictionaryObject(inDictionary, inName);
+	}
+
+	if(inDictionary->Exists(scParent))
+	{
+		// Get parent as direct object first to detect indirect references
+		RefCountPtr<PDFObject> parentDirect(inDictionary->QueryDirectObject(scParent));
+		if(!parentDirect)
+			return NULL;
+
+		// Extract parent ID if it's an indirect reference
+		ObjectIDType parentID = 0;
+		bool isIndirectRef = (parentDirect->GetType() == PDFObject::ePDFObjectIndirectObjectReference);
+		if(isIndirectRef)
+		{
+			parentID = ((PDFIndirectObjectReference*)parentDirect.GetPtr())->mObjectID;
+			if(ioParsingPath->EnterObject(parentID) != PDFHummus::eSuccess)
+			{
+				TRACE_LOG2("PDFParser::QueryInheritedDictionaryEntry, cycle detected in Parent chain at object %lu while searching for %s",
+					parentID, inName.substr(0, 100).c_str());
+				return NULL;
+			}
+		}
+
+		PDFObjectCastPtr<PDFDictionary> parent(QueryDictionaryObject(inDictionary, scParent));
+
+		PDFObject* result = NULL;
+		if(!!parent)
+		{
+			result = QueryInheritedDictionaryEntry(parent.GetPtr(), inName, ioParsingPath, inCurrentDepth + 1);
+		}
+
+		if(isIndirectRef)
+			ioParsingPath->ExitObject(parentID);
+
+		return result;
+	}
+
+	return NULL;
+}
+
+PDFObject* PDFParser::QueryInheritedDictionaryEntry(PDFDictionary* inDictionary,const std::string& inName)
+{
+	PDFParsingPath parsingPath;
+	return QueryInheritedDictionaryEntry(inDictionary, inName, &parsingPath, 0);
+}
+
 PDFObject* PDFParser::QueryArrayObject(PDFArray* inArray,unsigned long inIndex)
 {
 	RefCountPtr<PDFObject> anObject(inArray->QueryObject(inIndex));
@@ -1178,7 +1311,9 @@ EStatusCode PDFParser::ParsePreviousFileDirectory(LongFilePositionType inXrefPos
 			if (status != PDFHummus::eSuccess)
 				break;
 
-			bool hasPrev = trailerDictionary->Exists("Prev");
+			RefCountPtr<PDFDictionary> trailer(trailerDictionary);
+
+			bool hasPrev = trailer->Exists("Prev");
 
 			status = ParseXrefFromXrefTable(inXrefTable,inXrefSize,inXrefPosition,!hasPrev,outReadTableSize);
 			if(status != PDFHummus::eSuccess)
@@ -1191,7 +1326,7 @@ EStatusCode PDFParser::ParsePreviousFileDirectory(LongFilePositionType inXrefPos
 
 
 			// For hybrids, check also XRefStm entry
-			PDFObjectCastPtr<PDFInteger> xrefStmReference(trailerDictionary->QueryDirectObject("XRefStm"));
+			PDFObjectCastPtr<PDFInteger> xrefStmReference(trailer->QueryDirectObject("XRefStm"));
 			if(xrefStmReference.GetPtr())
 			{
 				// if exists, merge update xref
@@ -1203,7 +1338,8 @@ EStatusCode PDFParser::ParsePreviousFileDirectory(LongFilePositionType inXrefPos
 				}
 			}
 
-			*outTrailer = trailerDictionary;
+			trailer->AddRef();
+			*outTrailer = trailer.GetPtr();
 		}
 		else if(anObject->GetType() == PDFObject::ePDFObjectInteger && ((PDFInteger*)anObject.GetPtr())->GetValue() > 0)
 		{
@@ -1247,11 +1383,14 @@ EStatusCode PDFParser::ParsePreviousFileDirectory(LongFilePositionType inXrefPos
 
 			NotifyIndirectObjectEnd(xrefStream.GetPtr());
 
-			*outTrailer = xrefStream->QueryStreamDictionary();
+			RefCountPtr<PDFDictionary> trailer(xrefStream->QueryStreamDictionary());
 
 			status = ParseXrefFromXrefStream(inXrefTable,inXrefSize,xrefStream.GetPtr(),outReadTableSize);
 			if(status != PDFHummus::eSuccess)
 				break;
+
+			trailer->AddRef();
+			*outTrailer = trailer.GetPtr();
 		}
 		else
 		{
@@ -1716,6 +1855,17 @@ EStatusCode PDFParser::ReadXrefSegmentValue(IByteReader* inSource,int inEntrySiz
 	return status;
 }
 
+bool PDFParser::ValidateObjectsCount(long long inObjectsCount)
+{
+	// Any PDF objects counter cannot be negative or larger than what the actual xref table can hold
+	ObjectIDType actualXrefSize = GetXrefSize();
+	bool valid = inObjectsCount >= 0 && (unsigned long long)inObjectsCount <= actualXrefSize;
+	if (!valid) {
+		TRACE_LOG2("PDFParser::ValidateObjectsCount, invalid objects count %lld (actual xref size %lu)", inObjectsCount, actualXrefSize);
+	}
+	return valid;
+}
+
 PDFObject* PDFParser::ParseExistingInDirectStreamObject(ObjectIDType inObjectId)
 {
 	// parsing an object in an object stream requires the following:
@@ -1755,7 +1905,15 @@ PDFObject* PDFParser::ParseExistingInDirectStreamObject(ObjectIDType inObjectId)
 			status = PDFHummus::eFailure;
 			break;
 		}
-		ObjectIDType objectsCount = (ObjectIDType)streamObjectsCount->GetValue();
+
+		long long objectsCountValue = streamObjectsCount->GetValue();
+		if(!ValidateObjectsCount(objectsCountValue))
+		{
+			TRACE_LOG1("PDFParser::ParseExistingInDirectStreamObject, invalid N key in stream dictionary %ld",objectStreamID);
+			status = PDFHummus::eFailure;
+			break;
+		}
+		ObjectIDType objectsCount = (ObjectIDType)objectsCountValue;
 
 		PDFObjectCastPtr<PDFInteger> firstStreamObjectPosition(QueryDictionaryObject(streamDictionary.GetPtr(),"First"));
 		if(!firstStreamObjectPosition)
@@ -1798,14 +1956,22 @@ PDFObject* PDFParser::ParseExistingInDirectStreamObject(ObjectIDType inObjectId)
 			break;
 		}
 
-		// when parsing the header, should be at position already..so don't skip if already there [using GetCurrentPosition to see if parsed some]
-		if(mXrefTable[inObjectId].mRivision != 0 || skipperStream.GetCurrentPosition() == 0)
+		LongFilePositionType objectPositionInStream = objectStreamHeader[mXrefTable[inObjectId].mRivision].mObjectOffset +
+													  firstStreamObjectPosition->GetValue();
+
+		// header parsing above may have overshot the object's position. if so, reopen the stream from scratch
+		// so we can still reach it, rather than skipping to a position we've already passed.
+		if(!skipperStream.CanSkipTo(objectPositionInStream))
 		{
-			LongFilePositionType objectPositionInStream = objectStreamHeader[mXrefTable[inObjectId].mRivision].mObjectOffset +
-														  firstStreamObjectPosition->GetValue();
-			skipperStream.SkipTo(objectPositionInStream);
-			mObjectParser.ResetReadState();
+			delete objectSource;
+			objectSource = CreateInputStreamReader(objectStream.GetPtr());
+			skipperStream.Assign(objectSource);
+			MovePositionInStream(objectStream->GetStreamContentStart());
+			mObjectParser.SetReadStream(&skipperStream,&skipperStream);
 		}
+
+		skipperStream.SkipTo(objectPositionInStream);
+		mObjectParser.ResetReadState();
 
 		mDecryptionHelper.PauseDecryption(); // objects within objects stream already enjoy the object stream protection, and so are no longer encrypted
 		NotifyIndirectObjectStart(inObjectId,0);
@@ -1938,7 +2104,7 @@ IByteReader* PDFParser::CreateInputStreamReader(PDFStreamInput* inStream)
 				{
 					PDFObjectCastPtr<PDFDictionary> decodeParamsItem(QueryArrayObject(decodeParams.GetPtr(),i));
 
-					createStatus = CreateFilterForStream(result,(PDFName*)filterObject.GetPtr(), !decodeParamsItem ? NULL: decodeParamsItem.GetPtr(), inStream);
+					createStatus = CreateFilterForStream(result,filterObjectItem.GetPtr(), !decodeParamsItem ? NULL: decodeParamsItem.GetPtr(), inStream);
 				}
 
 				if(createStatus.first != eSuccess)
@@ -2102,10 +2268,27 @@ EStatusCodeAndIByteReader PDFParser::CreateFilterForStream(IByteReader* inStream
 			if (inDecodeParams)
 			{
 				PDFObjectCastPtr<PDFInteger> earlyObj(QueryDictionaryObject(inDecodeParams, "EarlyChange"));
-				early = earlyObj->GetValue();
+				if (!earlyObj)
+				{
+					TRACE_LOG("PDFParser::CreateFilterForStream, missing or invalid EarlyChange in LZW DecodeParams, defaulting to 1");
+				}
+				else
+				{
+					// per PDF spec, EarlyChange must be 0 or 1. clamp anything else
+					// back to the default rather than narrow a crafted long long into
+					// the int field used by InputLZWDecodeStream.
+					long long earlyValue = earlyObj->GetValue();
+					if (earlyValue == 0 || earlyValue == 1)
+					{
+						early = (int)earlyValue;
+					}
+					else
+					{
+						TRACE_LOG1("PDFParser::CreateFilterForStream, EarlyChange in LZW DecodeParams is out of range (%lld), expected 0 or 1, defaulting to 1", earlyValue);
+					}
+				}
 			}
-			lzwStream = new InputLZWDecodeStream(early);
-			lzwStream->Assign(inStream);
+			lzwStream = new InputLZWDecodeStream(inStream, early);
 			result = lzwStream;
 			EStatusCodeAndIByteReader createStatus = WrapWithPredictorStream(result, inDecodeParams);
 			if(createStatus.first == eFailure) {
@@ -2134,9 +2317,23 @@ EStatusCodeAndIByteReader PDFParser::CreateFilterForStream(IByteReader* inStream
 #endif
 		else if (inFilterName->GetValue() == "Crypt")
 		{
-			PDFObjectCastPtr<PDFName> cryptFilterName(QueryDictionaryObject(inDecodeParams, "Name"));
+			// per PDF spec, when DecodeParms or Name is missing, the default crypt
+			// filter name is "Identity" (i.e. no decryption applied)
+			std::string cryptName = "Identity";
+			if (inDecodeParams)
+			{
+				PDFObjectCastPtr<PDFName> cryptFilterName(QueryDictionaryObject(inDecodeParams, "Name"));
+				if (!cryptFilterName)
+				{
+					TRACE_LOG("PDFParser::CreateFilterForStream, missing or invalid Name in Crypt DecodeParms, defaulting to Identity");
+				}
+				else
+				{
+					cryptName = cryptFilterName->GetValue();
+				}
+			}
 
-			result = mDecryptionHelper.CreateDecryptionFilterForStream(inPDFStream, inStream, cryptFilterName->GetValue());
+			result = mDecryptionHelper.CreateDecryptionFilterForStream(inPDFStream, inStream, cryptName);
 		}
 		else if(mParserExtender)
 		{
@@ -2156,6 +2353,11 @@ EStatusCodeAndIByteReader PDFParser::CreateFilterForStream(IByteReader* inStream
 			break;
 		}
 	}while(false);
+
+	// null should not be returned in case of success, which means one of the branches actually failed but didn't note so. 
+	// iron this out by verifying that's not null
+	if(NULL == result && eSuccess == status)
+		status = eFailure;
 
 	return EStatusCodeAndIByteReader(status,result);
 

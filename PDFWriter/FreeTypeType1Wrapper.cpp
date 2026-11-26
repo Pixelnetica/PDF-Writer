@@ -21,11 +21,25 @@
 #include "FreeTypeType1Wrapper.h"
 #include "InputFile.h"
 #include "Trace.h"
+#include "FreeTypeWrapper.h"
 
 
-
-FreeTypeType1Wrapper::FreeTypeType1Wrapper(FT_Face inFace,const std::string& inFontFilePath,const std::string& inPFMFilePath)
+static std::string getExtension(const std::string& inFilePath)
 {
+	std::string::size_type dotPosition = inFilePath.rfind(".");
+
+	if(inFilePath.npos == dotPosition || (inFilePath.size() - 1) == dotPosition)
+		return "";
+	else
+		return inFilePath.substr(dotPosition + 1);
+}
+
+
+
+FreeTypeType1Wrapper::FreeTypeType1Wrapper(FT_Face inFace, FreeTypeWrapper* inInputFontsInformation,const std::string& inPFMFilePath)
+{
+	mInputFontsInformation = inInputFontsInformation;
+
 	if(FT_Get_PS_Font_Info(inFace,&mPSFontInfo) != 0)
 	{
 		TRACE_LOG("Unexpected failure in FreeTypeType1Wrapper::FreeTypeType1Wrapper. could not retrieve PS font info");
@@ -43,23 +57,26 @@ FreeTypeType1Wrapper::FreeTypeType1Wrapper(FT_Face inFace,const std::string& inF
 	else
 		mPSPrivateAvailable = true;
     
-    T1_EncodingType encodingType;
-    FT_Get_PS_Font_Value(inFace, PS_DICT_ENCODING_TYPE, 0, (void*)&encodingType, sizeof(encodingType));
-    mIsCustomEncoding = encodingType == T1_ENCODING_TYPE_ARRAY;
+    // FT_Get_PS_Font_Value returns the byte count read, <= 0 on error, and need
+    // not write encodingType when it fails
+    T1_EncodingType encodingType = T1_ENCODING_TYPE_NONE;
+    FT_Long encodingTypeRead = FT_Get_PS_Font_Value(inFace, PS_DICT_ENCODING_TYPE, 0, (void*)&encodingType, sizeof(encodingType));
+    mIsCustomEncoding = (encodingTypeRead > 0) && (encodingType == T1_ENCODING_TYPE_ARRAY);
 
+	// read additional metrics from pfm file if available
+	std::string fileExtension = inPFMFilePath.size() == 0 ? "" : getExtension(inPFMFilePath);
 	mPFMFileInfoRelevant = 
-		(inPFMFilePath.size() != 0 && mPFMReader.Read(inPFMFilePath) != PDFHummus::eFailure);
-    
-    // parse type 1 input file (my own parsing), to get extra info about encoding
-    if(inFontFilePath.size() != 0)
-    {
-        InputFile type1File;
-    
-        type1File.OpenFile(inFontFilePath);
-        mType1File.ReadType1File(type1File.GetInputStream());
-    
-        type1File.CloseFile();
-    }
+		(fileExtension == "PFM" || fileExtension == "pfm") && (mPFMReader.Read(inPFMFilePath) != PDFHummus::eFailure);
+
+	IByteReaderWithPosition* fontReader = mInputFontsInformation->GetFontReader(inFace);
+
+	if(!fontReader) {
+		mType1Loaded = false;
+	}
+	else {
+		fontReader->SetPosition(0); // reader is shared with FreeType, which may have left it anywhere
+		mType1Loaded = (mType1File.ReadType1File(fontReader) == PDFHummus::eSuccess);
+	}
     
     mFace = inFace;
 }
@@ -141,6 +158,9 @@ unsigned int FreeTypeType1Wrapper::GetGlyphForUnicodeChar(unsigned long inChar)
 
 std::string FreeTypeType1Wrapper::GetPrivateGlyphName(unsigned int inGlyphIndex)
 {
+    // mType1File is only meaningful when the type 1 file actually loaded
+    if(!mType1Loaded)
+        return ".notdef";
     return mType1File.GetGlyphCharStringName(inGlyphIndex);
 }
 

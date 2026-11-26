@@ -21,10 +21,7 @@ limitations under the License.
 #pragma once
 #include "IByteWriterWithPosition.h"
 #include "aescpp.h"
-
-#include <string>
-
-typedef std::basic_string<IOBasicTypes::Byte> ByteList;
+#include "ByteList.h"
 
 
 class OutputAESEncodeStream : public IByteWriterWithPosition
@@ -40,12 +37,14 @@ public:
 
 	virtual IOBasicTypes::LongBufferSizeType Write(const IOBasicTypes::Byte* inBuffer, IOBasicTypes::LongBufferSizeType inSize);
 	virtual IOBasicTypes::LongFilePositionType GetCurrentPosition();
+	virtual PDFHummus::EStatusCode Flush();
 
 private:
 	bool mOwnsStream;
 	IByteWriterWithPosition* mTargetStream;
 
 	bool mWroteIV;
+	bool mFlushed;
 
 	// inEncryptionKey in array form, for aes
 	unsigned char* mEncryptionKey;
@@ -57,5 +56,5 @@ private:
 
 	AESencrypt mEncrypt;
 
-	void Flush();
+	PDFHummus::EStatusCode EnsureIVWritten();
 };

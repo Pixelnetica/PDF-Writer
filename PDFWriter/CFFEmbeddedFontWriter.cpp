@@ -139,14 +139,16 @@ EStatusCode CFFEmbeddedFontWriter::CreateCFFSubset(
 	do
 	{
 
-		status = mOpenTypeFile.OpenFile(inFontInfo.GetFontFilePath());
-		if(status != PDFHummus::eSuccess)
+		mFontStream = inFontInfo.GetFontReader();
+		if(!mFontStream)
 		{
-			TRACE_LOG1("CFFEmbeddedFontWriter::CreateCFFSubset, cannot open type font file at %s",inFontInfo.GetFontFilePath().c_str());
+			TRACE_LOG("CFFEmbeddedFontWriter::CreateCFFSubset, failed to get font stream from FreeTypeFaceWrapper");
+			status = PDFHummus::eFailure;
 			break;
 		}
+		mFontStream->SetPosition(0); // reset stream position to start (more precise would be to save the original position)
 
-		status = mOpenTypeInput.ReadOpenTypeFile(mOpenTypeFile.GetInputStream(),(unsigned short)inFontInfo.GetFontIndex());
+		status = mOpenTypeInput.ReadOpenTypeFile(mFontStream,(unsigned short)inFontInfo.GetFontIndex());
 		if(status != PDFHummus::eSuccess)
 		{
 			TRACE_LOG("CFFEmbeddedFontWriter::CreateCFFSubset, failed to read true type file");
@@ -172,7 +174,7 @@ EStatusCode CFFEmbeddedFontWriter::CreateCFFSubset(
 		if(subsetGlyphIDs.front() != 0) // make sure 0 glyph is in
 			subsetGlyphIDs.insert(subsetGlyphIDs.begin(),0);
 
-		status = AddDependentGlyphs(subsetGlyphIDs);
+		status = mOpenTypeInput.mCFF.AddDependentGlyphs(subsetGlyphIDs);
 		if(status != PDFHummus::eSuccess)
 		{
 			TRACE_LOG("CFFEmbeddedFontWriter::CreateCFFSubset, failed to add dependent glyphs");
@@ -276,58 +278,6 @@ EStatusCode CFFEmbeddedFontWriter::CreateCFFSubset(
 		}
 	}while(false);
 
-	mOpenTypeFile.CloseFile();
-	return status;
-}
-
-EStatusCode CFFEmbeddedFontWriter::AddDependentGlyphs(UIntVector& ioSubsetGlyphIDs)
-{
-	EStatusCode status = PDFHummus::eSuccess;
-	UIntSet glyphsSet;
-	UIntVector::iterator it = ioSubsetGlyphIDs.begin();
-	bool hasCompositeGlyphs = false;
-
-	for(;it != ioSubsetGlyphIDs.end() && PDFHummus::eSuccess == status; ++it)
-	{
-		bool localHasCompositeGlyphs;
-		status = AddComponentGlyphs(*it,glyphsSet,localHasCompositeGlyphs);
-		hasCompositeGlyphs |= localHasCompositeGlyphs;
-	}
-
-	if(hasCompositeGlyphs)
-	{
-		UIntSet::iterator itNewGlyphs;
-
-		for(it = ioSubsetGlyphIDs.begin();it != ioSubsetGlyphIDs.end(); ++it)
-			glyphsSet.insert(*it);
-
-		ioSubsetGlyphIDs.clear();
-		for(itNewGlyphs = glyphsSet.begin(); itNewGlyphs != glyphsSet.end(); ++itNewGlyphs)
-			ioSubsetGlyphIDs.push_back(*itNewGlyphs);
-		
-		sort(ioSubsetGlyphIDs.begin(),ioSubsetGlyphIDs.end());
-	}	
-	return status;
-}
-
-EStatusCode CFFEmbeddedFontWriter::AddComponentGlyphs(unsigned int inGlyphID,UIntSet& ioComponents,bool &outFoundComponents)
-{
-	CharString2Dependencies dependencies;
-	EStatusCode status = mOpenTypeInput.mCFF.CalculateDependenciesForCharIndex(0,inGlyphID,dependencies);
-
-	if(PDFHummus::eSuccess == status && dependencies.mCharCodes.size() !=0)
-	{
-		UShortSet::iterator it = dependencies.mCharCodes.begin();
-		for(; it != dependencies.mCharCodes.end() && PDFHummus::eSuccess == status; ++it)
-		{
-			bool dummyFound;
-			ioComponents.insert(*it);
-			status = AddComponentGlyphs(*it,ioComponents,dummyFound);
-		}
-		outFoundComponents = true;
-	}
-	else
-		outFoundComponents = false;
 	return status;
 }
 
@@ -344,8 +294,8 @@ EStatusCode CFFEmbeddedFontWriter::WriteCFFHeader()
 	 // i'll probably just set it to something.
 	
 	OutputStreamTraits streamCopier(&mFontFileStream);
-	mOpenTypeFile.GetInputStream()->SetPosition(mOpenTypeInput.mCFF.mCFFOffset);
-	return streamCopier.CopyToOutputStream(mOpenTypeFile.GetInputStream(),mOpenTypeInput.mCFF.mHeader.hdrSize);
+	mFontStream->SetPosition(mOpenTypeInput.mCFF.mCFFOffset);
+	return streamCopier.CopyToOutputStream(mFontStream,mOpenTypeInput.mCFF.mHeader.hdrSize);
 }
 
 EStatusCode CFFEmbeddedFontWriter::WriteName(const std::string& inSubsetFontName)
@@ -543,8 +493,8 @@ EStatusCode CFFEmbeddedFontWriter::WriteStringIndex()
 		// starting position is equal to the strings end position. hence length is...
 
 		OutputStreamTraits streamCopier(&mFontFileStream);
-		mOpenTypeFile.GetInputStream()->SetPosition(mOpenTypeInput.mCFF.mCFFOffset + mOpenTypeInput.mCFF.mStringIndexPosition);
-		return streamCopier.CopyToOutputStream(mOpenTypeFile.GetInputStream(),
+		mFontStream->SetPosition(mOpenTypeInput.mCFF.mCFFOffset + mOpenTypeInput.mCFF.mStringIndexPosition);
+		return streamCopier.CopyToOutputStream(mFontStream,
 												(LongBufferSizeType)(mOpenTypeInput.mCFF.mGlobalSubrsPosition -
 												mOpenTypeInput.mCFF.mStringIndexPosition));
 	}
@@ -642,9 +592,11 @@ EStatusCode CFFEmbeddedFontWriter::WriteEncodings(const UIntVector& inSubsetGlyp
 		else
 			mPrimitivesWriter.WriteCard8(0);
 
-		// assuming that 0 is in the subset glyphs IDs, which does not require encoding
-		// get the encodings count
-		Byte encodingGlyphsCount = std::min((Byte)(inSubsetGlyphIDs.size()-1),encodingInfo->mEncodingsCount); 
+		// assuming that 0 is in the subset glyphs IDs, which does not require encoding.
+		// Output nCodes is Card8, so anything past 255 cannot be reproduced anyway.
+		unsigned short subsetEncodingCount = (unsigned short)(inSubsetGlyphIDs.size()-1);
+		unsigned short rawCount = std::min<unsigned short>(subsetEncodingCount, encodingInfo->mEncodingsCount);
+		Byte encodingGlyphsCount = (rawCount > 255) ? (Byte)255 : (Byte)rawCount;
 
 		mPrimitivesWriter.WriteCard8(encodingGlyphsCount);
 		for(Byte i=0; i < encodingGlyphsCount;++i)

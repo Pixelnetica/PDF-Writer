@@ -27,6 +27,7 @@
 #include "OutputStreamTraits.h"
 #include "InputStringBufferStream.h"
 #include "OpenTypeFileInput.h"
+#include "TrueTypeGlyphDependencies.h"
 #include "FSType.h"
 
 #include <sstream>
@@ -120,14 +121,16 @@ EStatusCode TrueTypeEmbeddedFontWriter::CreateTrueTypeSubset(	FreeTypeFaceWrappe
 	{
 		UIntVector subsetGlyphIDs = inSubsetGlyphIDs;
 
-		status = mTrueTypeFile.OpenFile(inFontInfo.GetFontFilePath());
-		if(status != PDFHummus::eSuccess)
+		mFontStream = inFontInfo.GetFontReader();
+		if(!mFontStream)
 		{
-			TRACE_LOG1("TrueTypeEmbeddedFontWriter::CreateTrueTypeSubset, cannot open true type font file at %s",inFontInfo.GetFontFilePath().c_str());
+			TRACE_LOG("TrueTypeEmbeddedFontWriter::CreateTrueTypeSubset, failed to get font stream from FreeTypeFaceWrapper");
+			status = PDFHummus::eFailure;
 			break;
 		}
+		mFontStream->SetPosition(0); // reset stream position to start (more precise would be to save the original position)
 
-		status = mTrueTypeInput.ReadOpenTypeFile(mTrueTypeFile.GetInputStream(),(unsigned short)inFontInfo.GetFontIndex());
+		status = mTrueTypeInput.ReadOpenTypeFile(mFontStream,(unsigned short)inFontInfo.GetFontIndex());
 		if(status != PDFHummus::eSuccess)
 		{
 			TRACE_LOG("TrueTypeEmbeddedFontWriter::CreateTrueTypeSubset, failed to read true type file");
@@ -287,7 +290,6 @@ EStatusCode TrueTypeEmbeddedFontWriter::CreateTrueTypeSubset(	FreeTypeFaceWrappe
 	}while(false);
 
 	delete[] locaTable;
-	mTrueTypeFile.CloseFile();
 	return status;
 }
 
@@ -298,7 +300,8 @@ void TrueTypeEmbeddedFontWriter::AddDependentGlyphs(UIntVector& ioSubsetGlyphIDs
 	bool hasCompositeGlyphs = false;
 
 	for(;it != ioSubsetGlyphIDs.end(); ++it)
-		hasCompositeGlyphs |= AddComponentGlyphs(*it,glyphsSet);
+		hasCompositeGlyphs |= TrueTypeGlyphDependencies::CollectComponentGlyphs(
+			*it, mTrueTypeInput.mGlyf, mTrueTypeInput.mMaxp.NumGlyphs, glyphsSet);
 
 	if(hasCompositeGlyphs)
 	{
@@ -310,36 +313,9 @@ void TrueTypeEmbeddedFontWriter::AddDependentGlyphs(UIntVector& ioSubsetGlyphIDs
 		ioSubsetGlyphIDs.clear();
 		for(itNewGlyphs = glyphsSet.begin(); itNewGlyphs != glyphsSet.end(); ++itNewGlyphs)
 			ioSubsetGlyphIDs.push_back(*itNewGlyphs);
-		
+
 		sort(ioSubsetGlyphIDs.begin(),ioSubsetGlyphIDs.end());
 	}
-}
-
-bool TrueTypeEmbeddedFontWriter::AddComponentGlyphs(unsigned int inGlyphID,UIntSet& ioComponents)
-{
-	GlyphEntry* glyfTableEntry;
-	UIntList::iterator itComponentGlyphs;
-	bool isComposite = false;
-
-	if(inGlyphID >= mTrueTypeInput.mMaxp.NumGlyphs)
-	{
-		TRACE_LOG2("TrueTypeEmbeddedFontWriter::AddComponentGlyphs, error, requested glyph index %ld is larger than the maximum glyph index for this font which is %ld. ",inGlyphID,mTrueTypeInput.mMaxp.NumGlyphs-1);
-		return false;
-	}
-
-	glyfTableEntry = mTrueTypeInput.mGlyf[inGlyphID];
-	if(glyfTableEntry != NULL && glyfTableEntry->mComponentGlyphs.size() > 0)
-	{
-		isComposite = true;
-		for(itComponentGlyphs = glyfTableEntry->mComponentGlyphs.begin(); 
-				itComponentGlyphs != glyfTableEntry->mComponentGlyphs.end(); 
-				++itComponentGlyphs)
-		{
-				ioComponents.insert(*itComponentGlyphs);
-				AddComponentGlyphs(*itComponentGlyphs,ioComponents);
-		}
-	}
-	return isComposite;
 }
 
 unsigned short TrueTypeEmbeddedFontWriter::GetSmallerPower2(unsigned short inNumber)
@@ -440,8 +416,8 @@ EStatusCode TrueTypeEmbeddedFontWriter::WriteHead()
 	startTableOffset = mFontFileStream.GetCurrentPosition();
 
 	// copy and save the current position
-	mTrueTypeFile.GetInputStream()->SetPosition(tableEntry->Offset);
-	streamCopier.CopyToOutputStream(mTrueTypeFile.GetInputStream(),tableEntry->Length);
+	mFontStream->SetPosition(tableEntry->Offset);
+	streamCopier.CopyToOutputStream(mFontStream,tableEntry->Length);
 	mPrimitivesWriter.PadTo4();
 	endOfStream = mFontFileStream.GetCurrentPosition();
 
@@ -512,8 +488,8 @@ EStatusCode TrueTypeEmbeddedFontWriter::WriteHHea()
 	startTableOffset = mFontFileStream.GetCurrentPosition();
 
 	// copy and save the current position
-	mTrueTypeFile.GetInputStream()->SetPosition(tableEntry->Offset);
-	streamCopier.CopyToOutputStream(mTrueTypeFile.GetInputStream(),tableEntry->Length);
+	mFontStream->SetPosition(tableEntry->Offset);
+	streamCopier.CopyToOutputStream(mFontStream,tableEntry->Length);
 	mPrimitivesWriter.PadTo4();
 	endOfStream = mFontFileStream.GetCurrentPosition();
 
@@ -586,8 +562,8 @@ EStatusCode TrueTypeEmbeddedFontWriter::WriteMaxp()
 	startTableOffset = mFontFileStream.GetCurrentPosition();
 
 	// copy and save the current position
-	mTrueTypeFile.GetInputStream()->SetPosition(tableEntry->Offset);
-	streamCopier.CopyToOutputStream(mTrueTypeFile.GetInputStream(),tableEntry->Length);
+	mFontStream->SetPosition(tableEntry->Offset);
+	streamCopier.CopyToOutputStream(mFontStream,tableEntry->Length);
 	mPrimitivesWriter.PadTo4();
 	endOfStream = mFontFileStream.GetCurrentPosition();
 
@@ -649,9 +625,9 @@ EStatusCode TrueTypeEmbeddedFontWriter::WriteGlyf(const UIntVector& inSubsetGlyp
 			inLocaTable[i] = inLocaTable[previousGlyphIndexEnd];
 		if(mTrueTypeInput.mGlyf[glyphIndex] != NULL)
 		{
-			mTrueTypeFile.GetInputStream()->SetPosition(tableEntry->Offset + 
+			mFontStream->SetPosition(tableEntry->Offset + 
 															mTrueTypeInput.mLoca[glyphIndex]);
-			streamCopier.CopyToOutputStream(mTrueTypeFile.GetInputStream(),
+			streamCopier.CopyToOutputStream(mFontStream,
 				mTrueTypeInput.mLoca[(glyphIndex) + 1] - mTrueTypeInput.mLoca[glyphIndex]);
 		}
 		inLocaTable[glyphIndex + 1] = (unsigned long)(mFontFileStream.GetCurrentPosition() - startTableOffset);
@@ -742,8 +718,8 @@ EStatusCode TrueTypeEmbeddedFontWriter::CreateTableCopy(const char* inTableName,
 	startTableOffset = mFontFileStream.GetCurrentPosition();
 
 	// copy and save the current position
-	mTrueTypeFile.GetInputStream()->SetPosition(tableEntry->Offset);
-	streamCopier.CopyToOutputStream(mTrueTypeFile.GetInputStream(),tableEntry->Length);
+	mFontStream->SetPosition(tableEntry->Offset);
+	streamCopier.CopyToOutputStream(mFontStream,tableEntry->Length);
 	mPrimitivesWriter.PadTo4();
 	endOfStream = mFontFileStream.GetCurrentPosition();
 

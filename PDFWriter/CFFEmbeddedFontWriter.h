@@ -24,10 +24,10 @@
 #include "ObjectsBasicTypes.h"
 #include "OpenTypeFileInput.h"
 #include "MyStringBuf.h"
-#include "InputFile.h"
 #include "CFFPrimitiveWriter.h"
 #include "OutputStringBufferStream.h"
 #include "IOBasicTypes.h"
+#include "InputByteArrayStream.h"
 
 #include <vector>
 #include <string>
@@ -90,7 +90,8 @@ public:
 
 private:
 	OpenTypeFileInput mOpenTypeInput;
-	InputFile mOpenTypeFile;
+	InputByteArrayStream mMemoryFontStream;
+	IByteReaderWithPosition* mFontStream;
 	CFFPrimitiveWriter mPrimitivesWriter;
 	OutputStringBufferStream mFontFileStream;
 	bool mIsCID;
@@ -120,8 +121,6 @@ private:
 					const std::string& inSubsetFontName,
 					bool& outNotEmbedded,
 					MyStringBuf& outFontProgram);
-	PDFHummus::EStatusCode AddDependentGlyphs(UIntVector& ioSubsetGlyphIDs);
-	PDFHummus::EStatusCode AddComponentGlyphs(unsigned int inGlyphID,UIntSet& ioComponents,bool &outFoundComponents);
 	PDFHummus::EStatusCode WriteCFFHeader();
 	PDFHummus::EStatusCode WriteName(const std::string& inSubsetFontName);
 	PDFHummus::EStatusCode WriteTopIndex();

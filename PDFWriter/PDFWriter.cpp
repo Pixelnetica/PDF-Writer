@@ -54,6 +54,7 @@ PDFWriter::PDFWriter(void)
 
 PDFWriter::~PDFWriter(void)
 {
+	Cleanup();
 }
 
 EPDFVersion thisOrDefaultVersion(EPDFVersion inPDFVersion, bool inWriteXrefAsXrefStream) {
@@ -309,6 +310,16 @@ PDFFormXObject* PDFWriter::CreateFormXObjectFromJPGFile(const std::string& inJPG
 PDFUsedFont* PDFWriter::GetFontForFile(const std::string& inFontFilePath,long inFontIndex)
 {
 	return mDocumentContext.GetFontForFile(inFontFilePath,inFontIndex);
+}
+
+PDFUsedFont* PDFWriter::GetFontForFile(const std::vector<IOBasicTypes::Byte>& inFontBuffer,long inFontIndex)
+{
+	return mDocumentContext.GetFontForFile(inFontBuffer,inFontIndex);
+}
+
+PDFUsedFont* PDFWriter::GetFontForStream(IByteReaderWithPosition* inFontStream,long inFontIndex)
+{
+	return mDocumentContext.GetFontForStream(inFontStream,inFontIndex);
 }
 
 PDFUsedFont* PDFWriter::GetFontForFile(const std::string& inFontFilePath,const std::string& inAdditionalMeticsFilePath,long inFontIndex)
