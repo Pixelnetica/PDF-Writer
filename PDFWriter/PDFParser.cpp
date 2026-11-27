@@ -50,16 +50,14 @@
 #include <cstdlib>
 using namespace PDFHummus;
 
-#define MAX_XREF_SIZE 9999999999LL
 #define MAX_HEADER_SCAN_POSITION 1024
-
-static const XrefEntryInput scEmptyEntry;
 
 PDFParser::PDFParser(void)
 {
 	mTrailer = NULL;
 	mPagesObjectIDs = NULL;
 	mParserExtender = NULL;
+	mXrefInUseEntriesCount = 0;
     mAllowExtendingSegments = true; // Gal 19.9.2013: here's some policy changer. basically i'm supposed to ignore all segments that declare objects past the trailer
                                     // declared size. but i would like to allow files that do extend. as this is incompatible with the specs, i'll make
                                     // this boolean dendent. i will sometimes make it public so ppl can actually modify this policy. for now, it's internal
@@ -74,7 +72,8 @@ PDFParser::~PDFParser(void)
 void PDFParser::ResetParser()
 {
 	mTrailer = NULL;
-	mXrefTable.clear();
+	mXrefTable.Reset();
+	mXrefInUseEntriesCount = 0;
 	delete[] mPagesObjectIDs;
 	mPagesObjectIDs = NULL;
 	mStream.Assign(NULL);
@@ -552,7 +551,7 @@ EStatusCode PDFParser::DetermineXrefSize()
 
 EStatusCode PDFParser::InitializeXref()
 {
-	mXrefTable.clear(); // probably not required...used to be spot for allocation when wasn't dynamic
+	mXrefTable.Reset(); // probably not required...used to be spot for allocation when wasn't dynamic
 	return PDFHummus::eSuccess;
 }
 
@@ -573,22 +572,16 @@ static bool ParseObjectIDTypeToken(const std::string& inToken, ObjectIDType& out
 	return true;
 }
 
-
-EStatusCode PDFParser::ExtendXrefToSize(XrefEntryInputVector& inXrefTable, ObjectIDType inXrefSize) {
-	if (inXrefTable.size() >= inXrefSize)
-		return eSuccess;
-	
-	if(inXrefSize > MAX_XREF_SIZE) {
-		TRACE_LOG("PDFParser::ExtendXrefToSize, invalid value for section length");
-		return eFailure;
-	}
-
-	inXrefTable.insert(inXrefTable.end(), inXrefSize-inXrefTable.size(), scEmptyEntry);
-	return eSuccess;
+static bool IsXrefSegmentInRange(ObjectIDType inSegmentStart, ObjectIDType inSegmentSize)
+{
+	// ObjectIDType is unsigned, so the segment end (start + size) could wrap. a wrap would yield
+	// a small segment end and either skip reading the segment or read into the wrong object slots.
+	return inSegmentSize <= scMaxObjectIDType - inSegmentStart;
 }
 
+
 static const std::string scXref = "xref";
-EStatusCode PDFParser::ParseXrefFromXrefTable(XrefEntryInputVector& inXrefTable,
+EStatusCode PDFParser::ParseXrefFromXrefTable(XrefEntryInputTable& inXrefTable,
                                               ObjectIDType inXrefSize,
                                               LongFilePositionType inXrefPosition,
 											  bool inIsFirstXref,
@@ -671,10 +664,7 @@ EStatusCode PDFParser::ParseXrefFromXrefTable(XrefEntryInputVector& inXrefTable,
 			if(segmentSize == 0)
 				continue; // probably will never happen
 
-			// guard against overflow when computing the segment end. ObjectIDType is
-			// unsigned, so a wrap would yield a small firstNonSectionObject and either
-			// skip the entry-reading loop entirely or read into the wrong object slots.
-			if(segmentSize > scMaxObjectIDType - currentObject)
+			if(!IsXrefSegmentInRange(currentObject, segmentSize))
 			{
 				TRACE_LOG2("PDFParser::ParseXref, xref segment overflows object id space (start=%lu size=%lu)", (unsigned long)currentObject, (unsigned long)segmentSize);
 				status = PDFHummus::eFailure;
@@ -698,26 +688,26 @@ EStatusCode PDFParser::ParseXrefFromXrefTable(XrefEntryInputVector& inXrefTable,
 					break;
 				if(currentObject < inXrefSize)
 				{
-					// make sure we have enough room
-					status = ExtendXrefToSize(inXrefTable, currentObject+1);
+					XrefEntryInput* xrefEntry;
+					status = inXrefTable.GetOrCreateEntry(currentObject, xrefEntry);
 					if (status != eSuccess)
 						break;
 
 					std::string positionToken((const char*)entry, 10);
 					std::string revisionToken((const char*)(entry + 11), 5);
-					if(!PDFHummus::TryParse(positionToken, inXrefTable[currentObject].mObjectPosition))
+					if(!PDFHummus::TryParse(positionToken, xrefEntry->mObjectPosition))
 					{
 						TRACE_LOG1("PDFParser::ParseXrefFromXrefTable, xref entry offset '%s' is not numeric.", positionToken.c_str());
 						status = PDFHummus::eFailure;
 						break;
 					}
-					if(!PDFHummus::TryParse(revisionToken, inXrefTable[currentObject].mRivision))
+					if(!PDFHummus::TryParse(revisionToken, xrefEntry->mRivision))
 					{
 						TRACE_LOG1("PDFParser::ParseXrefFromXrefTable, xref entry revision '%s' is not numeric.", revisionToken.c_str());
 						status = PDFHummus::eFailure;
 						break;
 					}
-					inXrefTable[currentObject].mType = entry[17] == 'n' ? eXrefEntryExisting:eXrefEntryDelete;
+					xrefEntry->mType = entry[17] == 'n' ? eXrefEntryExisting:eXrefEntryDelete;
 				}
 				++currentObject;
 			}
@@ -783,14 +773,15 @@ PDFObject* PDFParser::ParseNewObject(ObjectIDType inObjectId)
 		return NULL;
 
 	PDFObject* result = NULL;
+	EXrefEntryType entryType = mXrefTable.GetEntry(inObjectId)->mType;
 	do {
-		if(eXrefEntryExisting == mXrefTable[inObjectId].mType)
+		if(eXrefEntryExisting == entryType)
 		{
 			result = ParseExistingInDirectObject(inObjectId);
 			break;
 		}
-		
-		if(eXrefEntryStreamObject == mXrefTable[inObjectId].mType)
+
+		if(eXrefEntryStreamObject == entryType)
 		{
 			result = ParseExistingInDirectStreamObject(inObjectId);
 			break;
@@ -819,8 +810,9 @@ static const std::string scObj = "obj";
 PDFObject* PDFParser::ParseExistingInDirectObject(ObjectIDType inObjectID)
 {
 	PDFObject* readObject = NULL;
+	XrefEntryInput* xrefEntry = mXrefTable.GetEntry(inObjectID);
 
-	MovePositionInStream(mXrefTable[inObjectID].mObjectPosition);
+	MovePositionInStream(xrefEntry->mObjectPosition);
 
 	do
 	{
@@ -852,10 +844,10 @@ PDFObject* PDFParser::ParseExistingInDirectObject(ObjectIDType inObjectID)
 			break;
 		}
 
-		if((unsigned long)versionObject->GetValue() != mXrefTable[inObjectID].mRivision)
+		if((unsigned long)versionObject->GetValue() != xrefEntry->mRivision)
 		{
 			TRACE_LOG2("PDFParser::ParseExistingInDirectObject, failed to read object declaration, exepected version = %ld, found %ld",
-				mXrefTable[inObjectID].mRivision,versionObject->GetValue());
+				xrefEntry->mRivision,versionObject->GetValue());
 			break;
 		}
 
@@ -942,15 +934,13 @@ EStatusCode PDFParser::ParsePagesObjectIDs()
 		if(!ValidateObjectsCount(pagesCountValue))
 		{
 			// every leaf page is an indirect object that must have an xref entry, so the
-			// declared /Count cannot legitimately exceed the number of entries we read.
-			// note: do NOT compare against mXrefSize directly - that is the trailer /Size
-			// value (attacker-controlled). GetXrefSize() clamps it to mXrefTable.size().
+			// declared /Count cannot legitimately exceed the number of in use entries we read.
 			TRACE_LOG1("PDFParser::ParsePagesObjectIDs, invalid pages count %lld", pagesCountValue);
 			status = PDFHummus::eFailure;
 			break;
 		}
 
-		// safe: bounded above by actualXrefSize (an ObjectIDType) by the check above
+		// safe: bounded above by the in use entries count (an ObjectIDType) by the check above
 		mPagesCount = (unsigned long)pagesCountValue;
 		mPagesObjectIDs = new ObjectIDType[mPagesCount]();
 
@@ -1269,7 +1259,7 @@ EStatusCode PDFParser::ParsePreviousXrefs(PDFDictionary* inTrailer)
 
 	EStatusCode status;
 
-	XrefEntryInputVector aTable;
+	XrefEntryInputTable aTable;
 	do
 	{
 		PDFDictionary* trailerP = NULL;
@@ -1295,7 +1285,7 @@ EStatusCode PDFParser::ParsePreviousXrefs(PDFDictionary* inTrailer)
 }
 
 EStatusCode PDFParser::ParsePreviousFileDirectory(LongFilePositionType inXrefPosition,
-                                          XrefEntryInputVector& inXrefTable,
+                                          XrefEntryInputTable& inXrefTable,
                                           ObjectIDType inXrefSize,
                                           PDFDictionary** outTrailer,
                                           ObjectIDType* outReadTableSize)
@@ -1417,23 +1407,12 @@ EStatusCode PDFParser::ParsePreviousFileDirectory(LongFilePositionType inXrefPos
 	return status;
 }
 
-EStatusCode PDFParser::MergeXrefWithMainXref(XrefEntryInputVector& inTableToMerge, ObjectIDType inMergedTableSize)
+EStatusCode PDFParser::MergeXrefWithMainXref(XrefEntryInputTable& inTableToMerge, ObjectIDType inMergedTableSize)
 {
     if(inMergedTableSize > mXrefSize)
         mXrefSize = inMergedTableSize;
 
-	// make sure we have enough room
-	EStatusCode status = ExtendXrefToSize(mXrefTable, inTableToMerge.size());
-	if(status != eSuccess)
-		return status;
-
-	for(ObjectIDType i = 0; i < inTableToMerge.size(); ++i) // iterate by input table size which is what we actually want to read from (and not the logical size)
-	{
-		if(inTableToMerge[i].mType != eXrefEntryUndefined)
-			mXrefTable[i] =	inTableToMerge[i];
-	}
-
-	return eSuccess;
+	return mXrefTable.MergeFrom(inTableToMerge);
 }
 
 
@@ -1483,11 +1462,12 @@ EStatusCode PDFParser::ParseFileDirectory()
 		{
 			TRACE_LOG("PDFParser::ParseFileDirectory,Unexpected object at xref start");
 			status = eFailure;
+			break;
 		}
 
+		mXrefInUseEntriesCount = mXrefTable.CountInUseEntries();
 
 	}while(false);
-
 
 
 	return status;
@@ -1579,7 +1559,7 @@ EStatusCode PDFParser::BuildXrefTableAndTrailerFromXrefStream(long long inXrefSt
 
 }
 
-EStatusCode PDFParser::ParseXrefFromXrefStream(XrefEntryInputVector& inXrefTable,
+EStatusCode PDFParser::ParseXrefFromXrefStream(XrefEntryInputTable& inXrefTable,
                                                ObjectIDType inXrefSize,
                                                LongFilePositionType inXrefPosition,
                                                ObjectIDType* outReadTableSize)
@@ -1644,7 +1624,7 @@ EStatusCode PDFParser::ParseXrefFromXrefStream(XrefEntryInputVector& inXrefTable
 	return status;
 }
 
-EStatusCode PDFParser::ParseXrefFromXrefStream(XrefEntryInputVector& inXrefTable,
+EStatusCode PDFParser::ParseXrefFromXrefStream(XrefEntryInputTable& inXrefTable,
                                                    ObjectIDType inXrefSize,
                                                    PDFStreamInput* inXrefStream,
                                                    ObjectIDType* outReadTableSize)
@@ -1756,6 +1736,12 @@ EStatusCode PDFParser::ParseXrefFromXrefStream(XrefEntryInputVector& inXrefTable
 				segmentValue = (PDFInteger*)(segmentsIterator.GetItem());
 
 				ObjectIDType objectsCount = (ObjectIDType)segmentValue->GetValue();
+				if(!IsXrefSegmentInRange(startObject, objectsCount))
+				{
+					TRACE_LOG2("PDFParser::ParseXrefFromXrefStream, xref stream segment overflows object id space (start=%lu size=%lu)", (unsigned long)startObject, (unsigned long)objectsCount);
+					status = PDFHummus::eFailure;
+					break;
+				}
 				ObjectIDType readXrefSize = startObject +  objectsCount;
 
 				// if reading objects past expected range interesting consult policy
@@ -1785,7 +1771,7 @@ void PDFParser::MovePositionInStream(LongFilePositionType inPosition)
 	mObjectParser.ResetReadState();
 }
 
-EStatusCode PDFParser::ReadXrefStreamSegment(XrefEntryInputVector& inXrefTable,
+EStatusCode PDFParser::ReadXrefStreamSegment(XrefEntryInputTable& inXrefTable,
 											 ObjectIDType inSegmentStartObject,
 											 ObjectIDType inSegmentCount,
 											 IByteReader* inReadFrom,
@@ -1806,31 +1792,31 @@ EStatusCode PDFParser::ReadXrefStreamSegment(XrefEntryInputVector& inXrefTable,
 	{
 		long long entryType;
 
-		// make sure we have enough room
-		status = ExtendXrefToSize(inXrefTable, objectToRead+1);
+		XrefEntryInput* xrefEntry;
+		status = inXrefTable.GetOrCreateEntry(objectToRead, xrefEntry);
 		if(status != PDFHummus::eSuccess)
 			break;
 		status = ReadXrefSegmentValue(inReadFrom,inEntryWidths[0],entryType);
 		if(status != PDFHummus::eSuccess)
 			break;
-		status = ReadXrefSegmentValue(inReadFrom,inEntryWidths[1],inXrefTable[objectToRead].mObjectPosition);
+		status = ReadXrefSegmentValue(inReadFrom,inEntryWidths[1],xrefEntry->mObjectPosition);
 		if(status != PDFHummus::eSuccess)
 			break;
-		status = ReadXrefSegmentValue(inReadFrom,inEntryWidths[2],inXrefTable[objectToRead].mRivision);
+		status = ReadXrefSegmentValue(inReadFrom,inEntryWidths[2],xrefEntry->mRivision);
 		if(status != PDFHummus::eSuccess)
 			break;
 
 		if(0 == entryType)
 		{
-			inXrefTable[objectToRead].mType = eXrefEntryDelete;
+			xrefEntry->mType = eXrefEntryDelete;
 		}
 		else if (1 == entryType)
 		{
-			inXrefTable[objectToRead].mType = eXrefEntryExisting;
+			xrefEntry->mType = eXrefEntryExisting;
 		}
 		else if(2 == entryType)
 		{
-			inXrefTable[objectToRead].mType = eXrefEntryStreamObject;
+			xrefEntry->mType = eXrefEntryStreamObject;
 		}
 		else
 		{
@@ -1873,11 +1859,11 @@ EStatusCode PDFParser::ReadXrefSegmentValue(IByteReader* inSource,int inEntrySiz
 
 bool PDFParser::ValidateObjectsCount(long long inObjectsCount)
 {
-	// Any PDF objects counter cannot be negative or larger than what the actual xref table can hold
-	ObjectIDType actualXrefSize = GetXrefSize();
-	bool valid = inObjectsCount >= 0 && (unsigned long long)inObjectsCount <= actualXrefSize;
+	// Any PDF objects counter cannot be negative or larger than the number of objects the xref says exist.
+	// note: not the xref size, which is the highest object ID and may be far above the actual number of objects
+	bool valid = inObjectsCount >= 0 && (unsigned long long)inObjectsCount <= mXrefInUseEntriesCount;
 	if (!valid) {
-		TRACE_LOG2("PDFParser::ValidateObjectsCount, invalid objects count %lld (actual xref size %lu)", inObjectsCount, actualXrefSize);
+		TRACE_LOG2("PDFParser::ValidateObjectsCount, invalid objects count %lld (in use xref entries %lu)", inObjectsCount, (unsigned long)mXrefInUseEntriesCount);
 	}
 	return valid;
 }
@@ -1899,15 +1885,16 @@ PDFObject* PDFParser::ParseExistingInDirectStreamObject(ObjectIDType inObjectId)
 	InputStreamSkipperStream skipperStream;
 	ObjectIDType objectStreamID;
 	PDFObject* anObject = NULL;
+	XrefEntryInput* xrefEntry = mXrefTable.GetEntry(inObjectId);
 
 	do
 	{
-		objectStreamID = (ObjectIDType)mXrefTable[inObjectId].mObjectPosition;
+		objectStreamID = (ObjectIDType)xrefEntry->mObjectPosition;
 		PDFObjectCastPtr<PDFStreamInput> objectStream(ParseNewObject(objectStreamID));
 		if(!objectStream)
 		{
 			TRACE_LOG2("PDFParser::ParseExistingInDirectStreamObject, failed to parse object %ld. failed to find object stream for it, which should be %ld",
-						inObjectId,mXrefTable[inObjectId].mObjectPosition);
+						inObjectId,xrefEntry->mObjectPosition);
 			status = PDFHummus::eFailure;
 			break;
 		}
@@ -1922,8 +1909,10 @@ PDFObject* PDFParser::ParseExistingInDirectStreamObject(ObjectIDType inObjectId)
 			break;
 		}
 
+		// Sanity validating N for being a valid object ID type. No need for something stricter as we don't rely on it
+		// for allocation purposes.
 		long long objectsCountValue = streamObjectsCount->GetValue();
-		if(!ValidateObjectsCount(objectsCountValue))
+		if(objectsCountValue < 0 || (unsigned long long)objectsCountValue > (unsigned long long)scMaxObjectIDType)
 		{
 			TRACE_LOG1("PDFParser::ParseExistingInDirectStreamObject, invalid N key in stream dictionary %ld",objectStreamID);
 			status = PDFHummus::eFailure;
@@ -1949,30 +1938,26 @@ PDFObject* PDFParser::ParseExistingInDirectStreamObject(ObjectIDType inObjectId)
 
 		if(it == mObjectStreamsCache.end())
 		{
-			objectStreamHeader = new ObjectStreamHeaderEntry[objectsCount];
-			status = ParseObjectStreamHeader(objectStreamHeader,objectsCount);
+			status = ParseObjectStreamHeader(objectsCount,objectStreamHeader);
 			if(status != PDFHummus::eSuccess)
-			{
-				delete[] objectStreamHeader;
 				break;
-			}
 			it = mObjectStreamsCache.insert(ObjectIDTypeToObjectStreamHeaderEntryMap::value_type(objectStreamID,objectStreamHeader)).first;
 		}
 		objectStreamHeader = it->second;
 
 		// verify that i got the right object ID
-		if(objectsCount <= mXrefTable[inObjectId].mRivision || objectStreamHeader[mXrefTable[inObjectId].mRivision].mObjectNumber != inObjectId)
+		if(objectsCount <= xrefEntry->mRivision || objectStreamHeader[xrefEntry->mRivision].mObjectNumber != inObjectId)
 		{
 			TRACE_LOG2("PDFParser::ParseXrefFromXrefStream, wrong object. expecting to find object ID %ld, and found %ld",
 						inObjectId,
-						objectsCount <= mXrefTable[inObjectId].mRivision ?
+						objectsCount <= xrefEntry->mRivision ?
 							-1 :
-							objectStreamHeader[mXrefTable[inObjectId].mRivision].mObjectNumber);
+							objectStreamHeader[xrefEntry->mRivision].mObjectNumber);
 			status = PDFHummus::eFailure;
 			break;
 		}
 
-		LongFilePositionType objectPositionInStream = objectStreamHeader[mXrefTable[inObjectId].mRivision].mObjectOffset +
+		LongFilePositionType objectPositionInStream = objectStreamHeader[xrefEntry->mRivision].mObjectOffset +
 													  firstStreamObjectPosition->GetValue();
 
 		// header parsing above may have overshot the object's position. if so, reopen the stream from scratch
@@ -2018,12 +2003,17 @@ void PDFParser::NotifyIndirectObjectEnd(PDFObject* inObject) {
 }
 
 
-EStatusCode PDFParser::ParseObjectStreamHeader(ObjectStreamHeaderEntry* inHeaderInfo,ObjectIDType inObjectsCount)
+typedef std::vector<ObjectStreamHeaderEntry> ObjectStreamHeaderEntryVector;
+
+EStatusCode PDFParser::ParseObjectStreamHeader(ObjectIDType inObjectsCount,ObjectStreamHeaderEntry*& outHeaderInfo)
 {
-	ObjectIDType currentObject = 0;
+	// entries are collected as they are read, rather than allocating inObjectsCount up front,
+	// so memory follows what the stream actually contains and not what its N claims, this way avoiding a potential
+	// attack from very large N.
+	ObjectStreamHeaderEntryVector headerInfo;
 	EStatusCode status = PDFHummus::eSuccess;
 
-	while(currentObject < inObjectsCount && (PDFHummus::eSuccess == status))
+	while(headerInfo.size() < inObjectsCount && (PDFHummus::eSuccess == status))
 	{
 		PDFObjectCastPtr<PDFInteger> objectNumber(mObjectParser.ParseNewObject());
 		if(!objectNumber)
@@ -2040,9 +2030,16 @@ EStatusCode PDFParser::ParseObjectStreamHeader(ObjectStreamHeaderEntry* inHeader
 			status = PDFHummus::eFailure;
 			break;
 		}
-		inHeaderInfo[currentObject].mObjectNumber = (ObjectIDType)(objectNumber->GetValue());
-		inHeaderInfo[currentObject].mObjectOffset = objectPosition->GetValue();
-		++currentObject;
+		ObjectStreamHeaderEntry entry;
+		entry.mObjectNumber = (ObjectIDType)(objectNumber->GetValue());
+		entry.mObjectOffset = objectPosition->GetValue();
+		headerInfo.push_back(entry);
+	}
+
+	if(PDFHummus::eSuccess == status)
+	{
+		outHeaderInfo = new ObjectStreamHeaderEntry[inObjectsCount];
+		std::copy(headerInfo.begin(), headerInfo.end(), outHeaderInfo);
 	}
 	return status;
 }
@@ -2509,12 +2506,12 @@ bool PDFParser::IsEncryptionSupported()
 
 ObjectIDType PDFParser::GetXrefSize()
 {
-    return std::min<size_t>(mXrefSize,mXrefTable.size()); // combine logical and actual...to avoid unnecessary trouble
+    return std::min<size_t>(mXrefSize,mXrefTable.GetSize()); // combine logical and actual...to avoid unnecessary trouble
 }
 
 XrefEntryInput* PDFParser::GetXrefEntry(ObjectIDType inObjectID)
 {
-    return (inObjectID < GetXrefSize()) ? &(mXrefTable[inObjectID]) : NULL;
+    return (inObjectID < GetXrefSize()) ? mXrefTable.GetEntry(inObjectID) : NULL;
 }
 
 LongFilePositionType PDFParser::GetXrefPosition()
